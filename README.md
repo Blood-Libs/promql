@@ -14,9 +14,7 @@ evaluator.
 ## Installation
 
 <!-- blood-libs:install:start -->
-```sh
-blood pkg add github:Blood-Libs/promql@v0.1.0
-```
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/promql@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
 
 Or in `package.blood`:
@@ -125,6 +123,27 @@ let val: promql.EvalValue = promql.eval_instant_query(
 | `parser.blood` | Pratt parser, modifier parsing, and full semantic validator |
 | `format.blood` | Canonical `format` and multi-line `prettify` / `prettify_with_width` |
 | `eval.blood` | `InMemoryStore` and `eval_instant` / `eval_instant_query` engine |
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `GreptimeTeam/promql-parser` 0.11.2 using identical fixtures, identical FNV-1a 64-bit output checksums (`1692477440145765043`), ABBA interleaving, and `5×` liveness gates. Full harness and all 30 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** Parse and semantically validate 180 production PromQL queries (25 KiB: `histogram_quantile`, `rate`/`irate`/`predict_linear`, subqueries, `@`/`offset`, `on`/`ignoring`/`group_left`, regex matchers), format canonically, and prettify every AST.
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.695 ms/call | 2.657 ms/call | **Blood 3.82× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2812 KiB | 4716 KiB | -40% |
+| **Native ELF binary** (stripped release) | 981.9 KiB | 2225.1 KiB | -56% |
+| **Release build time** (cold) | 10.9s | 17.5s | 1.6× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 1.527 ms/call | N/A (not freestanding) | Only Blood runs freestanding |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 721.5 KiB / **262.7 KiB** | N/A | Freestanding Blood only |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 498.1 KiB / **215.6 KiB** | N/A | Freestanding Blood only |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=35 executed=35 passed=35 failed=0 skipped=0 refused=0` (5.13s) | — | 0 failed, 0 refused |
+
+> **Honest note:** Hand-written 256B-LUT lexer + Pratt parser beats GreptimeDB's LR `promql-parser` by **3.82× natively** (`0.695 ms` vs `2.657 ms`) with **-56% smaller ELF** and **-40% lower RSS** — and compiles 100% freestanding to `wasm32-unknown-unknown` (`215.6 KiB` `Oz` gz, `0` imports), whereas Rust `promql-parser` fails freestanding WASM with 7 `wasm-bindgen` imports (`chrono`). Also includes an in-memory instant evaluator (`InMemoryStore` + `eval_instant`).
+<!-- blood-libs:benchmarks:end -->
 
 ## Credits & License
 
