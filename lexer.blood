@@ -1,0 +1,510 @@
+/// Fast byte-level PromQL lexer with a 256-byte character class LUT and zero-copy token spans.
+namespace promql
+
+// Bitflags for the 256-byte ASCII classification lookup table.
+priv const CC_NONE: u8 = 0u8
+priv const CC_WS: u8 = 1u8
+priv const CC_DIGIT: u8 = 2u8
+priv const CC_ALPHA: u8 = 4u8
+priv const CC_HEX: u8 = 8u8
+priv const CC_DUR_UNIT: u8 = 16u8
+
+/// 256-byte character classification table for branch-minimal scanning.
+priv const CHAR_CLASS: [u8; 256] = [
+    // 0x00..0x0F: \t(9), \n(10), \v(11), \f(12), \r(13)
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8,
+    // 0x10..0x1F
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 0x20..0x2F: space(32)
+    1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 0x30..0x3F: '0'..'9' = DIGIT|HEX (10)
+    10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 0x40..0x4F: '@' (0), 'A'..'F' = ALPHA|HEX (12), 'G'..'O' = ALPHA (4)
+    0u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8,
+    // 0x50..0x5F: 'P'..'Z' = ALPHA (4), '_'(95) = ALPHA (4)
+    4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 0u8, 0u8, 0u8, 0u8, 4u8,
+    // 0x60..0x6F: '`'(0), 'a'..'c'(12), 'd'(12|16=28), 'e'..'f'(12), 'g'(4), 'h'(4|16=20), 'i'..'l'(4), 'm'(4|16=20), 'n'..'o'(4)
+    0u8, 12u8, 12u8, 12u8, 28u8, 12u8, 12u8, 4u8, 20u8, 4u8, 4u8, 4u8, 4u8, 20u8, 4u8, 4u8,
+    // 0x70..0x7F: 'p'..'r'(4), 's'(4|16=20), 't'..'v'(4), 'w'(4|16=20), 'x'(4), 'y'(4|16=20), 'z'(4)
+    4u8, 4u8, 4u8, 20u8, 4u8, 4u8, 4u8, 20u8, 4u8, 20u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 0x80..0xFF: non-ASCII bytes
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+@inline
+priv fn lut_is_ws(b: u8) -> bool { (CHAR_CLASS[b.to_u64()] & CC_WS) != CC_NONE }
+
+@inline
+priv fn lut_is_digit(b: u8) -> bool { (CHAR_CLASS[b.to_u64()] & CC_DIGIT) != CC_NONE }
+
+@inline
+priv fn lut_is_alpha(b: u8) -> bool { (CHAR_CLASS[b.to_u64()] & CC_ALPHA) != CC_NONE }
+
+@inline
+priv fn lut_is_alnum(b: u8) -> bool { (CHAR_CLASS[b.to_u64()] & (CC_ALPHA | CC_DIGIT)) != CC_NONE }
+
+@inline
+priv fn lut_is_hex(b: u8) -> bool { (CHAR_CLASS[b.to_u64()] & CC_HEX) != CC_NONE }
+
+@inline
+priv fn lut_is_dur_unit(b: u8) -> bool { (CHAR_CLASS[b.to_u64()] & CC_DUR_UNIT) != CC_NONE }
+
+/// Check if `b` is a valid escape character after `\` inside a single/double quoted string.
+@inline
+priv fn is_valid_escape_char(b: u8, quote: u8) -> bool {
+    if b == quote || b == '\\' { return true }
+    match b {
+        'a' | 'b' | 'f' | 'n' | 'r' | 't' | 'v' | 'x' | 'u' | 'U' => true,
+        _ => b >= '0' && b <= '7',
+    }
+}
+
+/// Mutable cursor state for the byte-level PromQL lexer.
+@derive(Copy)
+priv struct LexState {
+    priv pos: u64,
+    priv paren_depth: u64,
+    priv brace_open: bool,
+    priv bracket_open: bool,
+    priv got_colon: bool,
+}
+
+/// Scan a quoted string literal starting at `quote_pos` (where `bytes[quote_pos] == quote`).
+priv fn scan_string(bytes: [u8], quote_pos: u64, quote: u8) -> u64 fails { ParseError } {
+    let n: u64 = bytes.len()
+    let i: u64 = quote_pos + 1u64
+    if quote == '`' {
+        while i < n {
+            if bytes[i] == '`' {
+                return i + 1u64
+            }
+            i += 1u64
+        }
+        fail .LexError { pos: quote_pos, message: "unterminated quoted string `" }
+    }
+
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == '\\' {
+            i += 1u64
+            if i >= n {
+                fail .LexError { pos: i, message: "escape sequence not terminated" }
+            }
+            let esc: u8 = bytes[i]
+            if !is_valid_escape_char(esc, quote) {
+                let ch_s: str = std.text.from_scalar(esc.to_u32())
+                fail .LexError { pos: i, message: "unknown escape sequence '$ch_s'" }
+            }
+            i += 1u64
+        } else if b == quote {
+            return i + 1u64
+        } else if b == '\n' {
+            fail .LexError { pos: i, message: "unterminated quoted string" }
+        } else {
+            i += 1u64
+        }
+    }
+    let q_str: str = std.text.from_scalar(quote.to_u32())
+    fail .LexError { pos: quote_pos, message: "unterminated quoted string $q_str" }
+}
+
+/// Scan a number or duration starting at `start` (returns `(TokenKind, end_pos)`).
+priv fn scan_number_or_duration(input: str, bytes: [u8], start: u64) -> (TokenKind, u64) fails { ParseError } {
+    let n: u64 = bytes.len()
+    let i: u64 = start
+    let is_hex: bool = false
+
+    if i + 1u64 < n && bytes[i] == '0' && (bytes[i + 1u64] == 'x' || bytes[i + 1u64] == 'X') {
+        is_hex = true
+        i += 2u64
+    }
+
+    if is_hex {
+        while i < n && (lut_is_hex(bytes[i]) || bytes[i] == '_') { i += 1u64 }
+    } else {
+        while i < n && (lut_is_digit(bytes[i]) || bytes[i] == '_') { i += 1u64 }
+    }
+
+    let seen_dot: bool = false
+    if !is_hex && i < n && bytes[i] == '.' {
+        seen_dot = true
+        i += 1u64
+        while i < n && (lut_is_digit(bytes[i]) || bytes[i] == '_') { i += 1u64 }
+    }
+
+    let seen_exp: bool = false
+    if !is_hex && i < n && (bytes[i] == 'e' || bytes[i] == 'E') {
+        seen_exp = true
+        i += 1u64
+        if i < n && (bytes[i] == '+' || bytes[i] == '-') {
+            i += 1u64
+        }
+        while i < n && (lut_is_digit(bytes[i]) || bytes[i] == '_') { i += 1u64 }
+    }
+
+    // If next byte is not alpha and not '.', this is a complete Number token.
+    let next_blocks_num: bool = i < n && (lut_is_alpha(bytes[i]) || bytes[i] == '.')
+    if !next_blocks_num {
+        return (.Number, i)
+    }
+
+    // Try scanning remaining duration units (only if pure integer digits so far, no hex/dot/exp).
+    if !is_hex && !seen_dot && !seen_exp && i < n && lut_is_dur_unit(bytes[i]) {
+        let j: u64 = i + 1u64
+        if j < n && bytes[j] == 's' {
+            j += 1u64
+        }
+        let valid_dur_shape: bool = true
+        while j < n && lut_is_digit(bytes[j]) {
+            while j < n && lut_is_digit(bytes[j]) { j += 1u64 }
+            if j < n && lut_is_dur_unit(bytes[j]) && bytes[j] != 'y' {
+                j += 1u64
+                if j < n && bytes[j] == 's' { j += 1u64 }
+            } else {
+                valid_dur_shape = false
+                break
+            }
+        }
+        if valid_dur_shape && (j >= n || (!lut_is_alnum(bytes[j]) && bytes[j] != '.')) {
+            return (.Duration, j)
+        }
+        // Advance past offending byte for diagnostic span
+        let err_end: u64 = if j < n { j + 1u64 } else { n }
+        let bad: view str = input[start..err_end]
+        fail .LexError { pos: start, message: "bad number or duration syntax: $bad" }
+    }
+
+    let err_end: u64 = if i < n { i + 1u64 } else { n }
+    // Ensure UTF-8 boundary for slice in error message
+    let safe_end: u64 = input.floor_char_boundary(err_end)
+    let bad_s: str = if safe_end > start { input[start..safe_end].clone() } else { input[start..i].clone() }
+    fail .LexError { pos: start, message: "bad number or duration syntax: $bad_s" }
+}
+
+/// Tokenize a complete PromQL query string into a `Vec<Token>` ending with `TokenKind.Eof`.
+pub fn lex(input: str) -> Vec<Token> fails { ParseError } {
+    let bytes: [u8] = input
+    let n: u64 = bytes.len()
+    let tokens: Vec<Token> = Vec.with_capacity<Token>(n / 3u64 + 4u64)
+    let st: LexState = LexState {
+        pos: 0u64,
+        paren_depth: 0u64,
+        brace_open: false,
+        bracket_open: false,
+        got_colon: false,
+    }
+
+    while st.pos < n {
+        let b: u8 = bytes[st.pos]
+
+        // Skip whitespace in every state
+        if lut_is_ws(b) {
+            st.pos += 1u64
+            while st.pos < n && lut_is_ws(bytes[st.pos]) { st.pos += 1u64 }
+            continue
+        }
+
+        // Inside `{ ... }` (vector selector label matchers)
+        if st.brace_open {
+            if b == '#' {
+                st.pos += 1u64
+                while st.pos < n && bytes[st.pos] != '\n' && bytes[st.pos] != '\r' { st.pos += 1u64 }
+                continue
+            }
+            if b == ',' {
+                tokens.push(Token { kind: .Comma, start: st.pos, end: st.pos + 1u64 })
+                st.pos += 1u64
+                continue
+            }
+            if b == '}' {
+                st.brace_open = false
+                tokens.push(Token { kind: .RightBrace, start: st.pos, end: st.pos + 1u64 })
+                st.pos += 1u64
+                continue
+            }
+            if b == '{' {
+                fail .LexError { pos: st.pos, message: "unexpected left brace '{' inside braces" }
+            }
+            if b == '=' {
+                if st.pos + 1u64 < n && bytes[st.pos + 1u64] == '~' {
+                    tokens.push(Token { kind: .EqlRegex, start: st.pos, end: st.pos + 2u64 })
+                    st.pos += 2u64
+                } else {
+                    tokens.push(Token { kind: .Assign, start: st.pos, end: st.pos + 1u64 })
+                    st.pos += 1u64
+                }
+                continue
+            }
+            if b == '!' {
+                if st.pos + 1u64 >= n {
+                    fail .LexError { pos: st.pos, message: "'!' can not be at the end" }
+                }
+                let next: u8 = bytes[st.pos + 1u64]
+                if next == '~' {
+                    tokens.push(Token { kind: .NeqRegex, start: st.pos, end: st.pos + 2u64 })
+                    st.pos += 2u64
+                } else if next == '=' {
+                    tokens.push(Token { kind: .Neq, start: st.pos, end: st.pos + 2u64 })
+                    st.pos += 2u64
+                } else {
+                    let cs: str = std.text.from_scalar(next.to_u32())
+                    fail .LexError { pos: st.pos + 1u64, message: "unexpected character after '!' inside braces: '$cs'" }
+                }
+                continue
+            }
+            if b == '"' || b == '\'' || b == '`' {
+                let start: u64 = st.pos
+                let end: u64 = scan_string(bytes, start, b)?
+                tokens.push(Token { kind: .String, start, end })
+                st.pos = end
+                continue
+            }
+            if lut_is_alpha(b) {
+                let start: u64 = st.pos
+                let i: u64 = start + 1u64
+                while i < n && lut_is_alnum(bytes[i]) { i += 1u64 }
+                // Recognize `or` (case-insensitive) as `Lor` inside `{...}` ONLY when followed by whitespace
+                let is_or_kw: bool = (i - start) == 2u64
+                    && (bytes[start] | 32u8) == 'o'
+                    && (bytes[start + 1u64] | 32u8) == 'r'
+                    && i < n
+                    && lut_is_ws(bytes[i])
+                let kind: TokenKind = if is_or_kw { .Lor } else { .Identifier }
+                tokens.push(Token { kind, start, end: i })
+                st.pos = i
+                continue
+            }
+            let dec: std.text.Decoded = std.text.decode_char(input, st.pos)
+            let cs: str = std.text.from_scalar(dec.c)
+            fail .LexError { pos: st.pos, message: "unexpected character inside braces: '$cs'" }
+        }
+
+        // Inside `[ ... ]` (matrix range or subquery selector)
+        if st.bracket_open {
+            if b == ']' {
+                st.bracket_open = false
+                st.got_colon = false
+                tokens.push(Token { kind: .RightBracket, start: st.pos, end: st.pos + 1u64 })
+                st.pos += 1u64
+                continue
+            }
+            if b == ':' {
+                if st.got_colon {
+                    fail .LexError { pos: st.pos, message: "unexpected second colon(:) in brackets" }
+                }
+                // Check if colon is the first non-whitespace token right after `[`
+                if tokens.len() > 0u64 && tokens[tokens.len() - 1u64].kind == .LeftBracket {
+                    fail .LexError { pos: st.pos, message: "expect duration before first colon(:) in brackets" }
+                }
+                st.got_colon = true
+                tokens.push(Token { kind: .Colon, start: st.pos, end: st.pos + 1u64 })
+                st.pos += 1u64
+                continue
+            }
+            if lut_is_digit(b) || (b == '.' && st.pos + 1u64 < n && lut_is_digit(bytes[st.pos + 1u64])) {
+                let start: u64 = st.pos
+                let scanned: (TokenKind, u64) = scan_number_or_duration(input, bytes, start)?
+                tokens.push(Token { kind: scanned.0, start, end: scanned.1 })
+                st.pos = scanned.1
+                continue
+            }
+            if b == '[' {
+                fail .LexError { pos: st.pos, message: "unexpected left brace '[' inside brackets" }
+            }
+            let dec: std.text.Decoded = std.text.decode_char(input, st.pos)
+            let cs: str = std.text.from_scalar(dec.c)
+            fail .LexError { pos: st.pos, message: "unexpected character inside brackets: '$cs'" }
+        }
+
+        // Top-level / general expression state
+        match b {
+            '#' => {
+                st.pos += 1u64
+                while st.pos < n && bytes[st.pos] != '\n' && bytes[st.pos] != '\r' { st.pos += 1u64 }
+            },
+            '@' => {
+                tokens.push(Token { kind: .At, start: st.pos, end: st.pos + 1u64 })
+                st.pos += 1u64
+            },
+            ',' => {
+                tokens.push(Token { kind: .Comma, start: st.pos, end: st.pos + 1u64 })
+                st.pos += 1u64
+            },
+            '*' => {
+                tokens.push(Token { kind: .Mul, start: st.pos, end: st.pos + 1u64 })
+                st.pos += 1u64
+            },
+            '/' => {
+                tokens.push(Token { kind: .Div, start: st.pos, end: st.pos + 1u64 })
+                st.pos += 1u64
+            },
+            '%' => {
+                tokens.push(Token { kind: .Mod, start: st.pos, end: st.pos + 1u64 })
+                st.pos += 1u64
+            },
+            '+' => {
+                tokens.push(Token { kind: .Add, start: st.pos, end: st.pos + 1u64 })
+                st.pos += 1u64
+            },
+            '-' => {
+                tokens.push(Token { kind: .Sub, start: st.pos, end: st.pos + 1u64 })
+                st.pos += 1u64
+            },
+            '^' => {
+                tokens.push(Token { kind: .Pow, start: st.pos, end: st.pos + 1u64 })
+                st.pos += 1u64
+            },
+            '=' => {
+                if st.pos + 1u64 < n && bytes[st.pos + 1u64] == '=' {
+                    tokens.push(Token { kind: .Eqlc, start: st.pos, end: st.pos + 2u64 })
+                    st.pos += 2u64
+                } else if st.pos + 1u64 < n && bytes[st.pos + 1u64] == '~' {
+                    fail .LexError { pos: st.pos + 1u64, message: "unexpected character after '=': '~'" }
+                } else {
+                    tokens.push(Token { kind: .Assign, start: st.pos, end: st.pos + 1u64 })
+                    st.pos += 1u64
+                }
+            },
+            '!' => {
+                if st.pos + 1u64 >= n {
+                    fail .LexError { pos: st.pos, message: "'!' can not be at the end" }
+                }
+                let next: u8 = bytes[st.pos + 1u64]
+                if next == '=' {
+                    tokens.push(Token { kind: .Neq, start: st.pos, end: st.pos + 2u64 })
+                    st.pos += 2u64
+                } else {
+                    let cs: str = std.text.from_scalar(next.to_u32())
+                    fail .LexError { pos: st.pos + 1u64, message: "unexpected character after '!': '$cs'" }
+                }
+            },
+            '<' => {
+                if st.pos + 1u64 < n && bytes[st.pos + 1u64] == '=' {
+                    tokens.push(Token { kind: .Lte, start: st.pos, end: st.pos + 2u64 })
+                    st.pos += 2u64
+                } else {
+                    tokens.push(Token { kind: .Lss, start: st.pos, end: st.pos + 1u64 })
+                    st.pos += 1u64
+                }
+            },
+            '>' => {
+                if st.pos + 1u64 < n && bytes[st.pos + 1u64] == '=' {
+                    tokens.push(Token { kind: .Gte, start: st.pos, end: st.pos + 2u64 })
+                    st.pos += 2u64
+                } else {
+                    tokens.push(Token { kind: .Gtr, start: st.pos, end: st.pos + 1u64 })
+                    st.pos += 1u64
+                }
+            },
+            '(' => {
+                st.paren_depth += 1u64
+                tokens.push(Token { kind: .LeftParen, start: st.pos, end: st.pos + 1u64 })
+                st.pos += 1u64
+            },
+            ')' => {
+                if st.paren_depth == 0u64 {
+                    fail .LexError { pos: st.pos, message: "unexpected right parenthesis ')'" }
+                }
+                st.paren_depth -= 1u64
+                tokens.push(Token { kind: .RightParen, start: st.pos, end: st.pos + 1u64 })
+                st.pos += 1u64
+            },
+            '{' => {
+                st.brace_open = true
+                tokens.push(Token { kind: .LeftBrace, start: st.pos, end: st.pos + 1u64 })
+                st.pos += 1u64
+            },
+            '}' => {
+                fail .LexError { pos: st.pos, message: "unexpected right brace '}'" }
+            },
+            '[' => {
+                st.bracket_open = true
+                st.got_colon = false
+                tokens.push(Token { kind: .LeftBracket, start: st.pos, end: st.pos + 1u64 })
+                st.pos += 1u64
+            },
+            ']' => {
+                fail .LexError { pos: st.pos, message: "unexpected right bracket ']'" }
+            },
+            '"' | '\'' | '`' => {
+                let start: u64 = st.pos
+                let end: u64 = scan_string(bytes, start, b)?
+                tokens.push(Token { kind: .String, start, end })
+                st.pos = end
+            },
+            '.' => {
+                if st.pos + 1u64 < n && lut_is_digit(bytes[st.pos + 1u64]) {
+                    let start: u64 = st.pos
+                    let scanned: (TokenKind, u64) = scan_number_or_duration(input, bytes, start)?
+                    tokens.push(Token { kind: scanned.0, start, end: scanned.1 })
+                    st.pos = scanned.1
+                } else if st.pos + 1u64 < n {
+                    let dec: std.text.Decoded = std.text.decode_char(input, st.pos + 1u64)
+                    let cs: str = std.text.from_scalar(dec.c)
+                    fail .LexError { pos: st.pos + 1u64, message: "unexpected character after '.': '$cs'" }
+                } else {
+                    fail .LexError { pos: st.pos, message: "unexpected character: '.'" }
+                }
+            },
+            _ => {
+                if lut_is_digit(b) {
+                    let start: u64 = st.pos
+                    let scanned: (TokenKind, u64) = scan_number_or_duration(input, bytes, start)?
+                    tokens.push(Token { kind: scanned.0, start, end: scanned.1 })
+                    st.pos = scanned.1
+                } else if lut_is_alpha(b) || b == ':' {
+                    let start: u64 = st.pos
+                    let i: u64 = start
+                    let has_colon: bool = false
+                    while i < n && (lut_is_alnum(bytes[i]) || bytes[i] == ':') {
+                        if bytes[i] == ':' { has_colon = true }
+                        i += 1u64
+                    }
+                    let kind: TokenKind = if has_colon {
+                        .MetricIdentifier
+                    } else {
+                        match lookup_keyword(bytes, start, i) {
+                            .Some(kw) => {
+                                // `fill`, `fill_left`, `fill_right` are only keywords when followed by `(`.
+                                if kw is .Fill | .FillLeft | .FillRight {
+                                    let la: u64 = i
+                                    while la < n && lut_is_ws(bytes[la]) { la += 1u64 }
+                                    if la < n && bytes[la] == '(' { kw } else { .Identifier }
+                                } else {
+                                    kw
+                                }
+                            },
+                            .None => .Identifier,
+                        }
+                    }
+                    tokens.push(Token { kind, start, end: i })
+                    st.pos = i
+                } else {
+                    let dec: std.text.Decoded = std.text.decode_char(input, st.pos)
+                    let cs: str = std.text.from_scalar(dec.c)
+                    fail .LexError { pos: st.pos, message: "unexpected character: '$cs'" }
+                }
+            },
+        }
+    }
+
+    if st.brace_open {
+        fail .LexError { pos: n, message: "unexpected end of input inside braces" }
+    }
+    if st.bracket_open {
+        fail .LexError { pos: n, message: "unexpected end of input inside brackets" }
+    }
+    if st.paren_depth > 0u64 {
+        fail .LexError { pos: n, message: "unclosed left parenthesis" }
+    }
+
+    tokens.push(Token { kind: .Eof, start: n, end: n })
+    tokens
+}

@@ -1,0 +1,126 @@
+/// Lexer tests covering all PromQL 2.x/3.x tokens, brace/bracket modes, comments, and lex errors.
+namespace promql
+
+priv fn kinds_of(input: str) -> Vec<TokenKind> fails { ParseError } {
+    let toks: Vec<Token> = lex(input)?
+    let out: Vec<TokenKind> = []
+    for t in toks {
+        if t.kind != .Eof {
+            out.push(t.kind)
+        }
+    }
+    out
+}
+
+test "lexer scans punctuation, operators, and comments" {
+    assert kinds_of(",")? == [.Comma]
+    assert kinds_of("()")? == [.LeftParen, .RightParen]
+    assert kinds_of("{}")? == [.LeftBrace, .RightBrace]
+    assert kinds_of("[5m]")? == [.LeftBracket, .Duration, .RightBracket]
+    assert kinds_of("[ 5m ]")? == [.LeftBracket, .Duration, .RightBracket]
+    assert kinds_of("[5m:1m]")? == [.LeftBracket, .Duration, .Colon, .Duration, .RightBracket]
+    assert kinds_of("[5m:]")? == [.LeftBracket, .Duration, .Colon, .RightBracket]
+    assert kinds_of("+ - * / % ^ == != <= < >= > @")? == [
+        .Add, .Sub, .Mul, .Div, .Mod, .Pow, .Eqlc, .Neq, .Lte, .Lss, .Gte, .Gtr, .At,
+    ]
+    assert kinds_of("# full line comment\nfoo # trailing comment\n")? == [.Identifier]
+}
+
+test "lexer scans keywords case-insensitively and handles fill lookahead" {
+    assert kinds_of("AND or UnLeSs ATAN2 BOOL ON IGNORING GROUP_LEFT GROUP_RIGHT BY WITHOUT OFFSET")? == [
+        .Land, .Lor, .Lunless, .Atan2, .Bool, .On, .Ignoring,
+        .GroupLeft, .GroupRight, .By, .Without, .Offset,
+    ]
+    assert kinds_of("sum avg count min max group stddev stdvar topk bottomk count_values quantile limitk limit_ratio")? == [
+        .Sum, .Avg, .Count, .Min, .Max, .Group, .Stddev, .Stdvar,
+        .Topk, .Bottomk, .CountValues, .Quantile, .Limitk, .LimitRatio,
+    ]
+    assert kinds_of("START END Inf NaN inf nan")? == [
+        .Start, .End, .Number, .Number, .Number, .Number,
+    ]
+    // `fill` followed by `(` is Fill keyword; otherwise Identifier (metric name)
+    assert kinds_of("a + fill(0) b")? == [.Identifier, .Add, .Fill, .LeftParen, .Number, .RightParen, .Identifier]
+    assert kinds_of("a + fill_left(1) fill_right(2) b")? == [
+        .Identifier, .Add, .FillLeft, .LeftParen, .Number, .RightParen,
+        .FillRight, .LeftParen, .Number, .RightParen, .Identifier,
+    ]
+    assert kinds_of("fill + fill_left + fill_right")? == [
+        .Identifier, .Add, .Identifier, .Add, .Identifier,
+    ]
+}
+
+test "lexer scans numbers with underscores, hex, scientific, durations, and metric colons" {
+    assert kinds_of("1_000 0x1F_FF 1.5e-3 .5 5. 1h30m15s500ms")? == [
+        .Number, .Number, .Number, .Number, .Number, .Duration,
+    ]
+    assert kinds_of("http:requests:total :rule_name")? == [.MetricIdentifier, .MetricIdentifier]
+}
+
+test "lexer handles inside-braces mode, regex ops, quoted UTF-8 names, and OR matcher keyword" {
+    assert kinds_of("foo{a=\"b\", c!=\"d\", e=~\"f\", g!~\"h\"}")? == [
+        .Identifier, .LeftBrace,
+        .Identifier, .Assign, .String, .Comma,
+        .Identifier, .Neq, .String, .Comma,
+        .Identifier, .EqlRegex, .String, .Comma,
+        .Identifier, .NeqRegex, .String,
+        .RightBrace,
+    ]
+    // Keywords inside braces (like `NaN`, `sum`, `or="or"`) scan as Identifier
+    assert kinds_of("foo{NaN='bc', sum=\"1\", or=\"or\"}")? == [
+        .Identifier, .LeftBrace,
+        .Identifier, .Assign, .String, .Comma,
+        .Identifier, .Assign, .String, .Comma,
+        .Identifier, .Assign, .String,
+        .RightBrace,
+    ]
+    // `or` followed by whitespace inside braces scans as `Lor`
+    assert kinds_of("foo{a=\"1\" or b=\"2\" OR c=\"3\"}")? == [
+        .Identifier, .LeftBrace,
+        .Identifier, .Assign, .String, .Lor,
+        .Identifier, .Assign, .String, .Lor,
+        .Identifier, .Assign, .String,
+        .RightBrace,
+    ]
+    // Prometheus 3.x UTF-8 quoted metric and label names inside braces
+    assert kinds_of("{\"http.server.duration\", \"service.name\"=\"api\"}")? == [
+        .LeftBrace, .String, .Comma, .String, .Assign, .String, .RightBrace,
+    ]
+}
+
+test "lexer reports crisp errors on malformed inputs" {
+    let bad: Vec<str> = [
+        "1 =~ 1",
+        "1 !~ 1",
+        "!",
+        "!a",
+        ".",
+        ".a",
+        "2.5.",
+        "100..4",
+        "0deadbeef",
+        "(1))",
+        "((1)",
+        "(",
+        "{",
+        "}",
+        "foo{{}}",
+        "foo[5m",
+        "foo]",
+        "foo[[5m]]",
+        "foo[:5m]",
+        "foo[5m:1m:1s]",
+        "foo[5mm]",
+        "foo[5m1]",
+        "foo{a:b=\"1\"}",
+        "foo{a*\"1\"}",
+        "\"unterminated",
+        "'unterminated",
+        "`unterminated",
+        "\"\\c\"",
+        "\"\\",
+    ]
+    for s in bad {
+        let r: Result<Vec<Token>, ParseError> = try lex(s)
+        assert r.is_err()
+    }
+}

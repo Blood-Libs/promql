@@ -1,0 +1,1065 @@
+/// Pratt parser and semantic validator for PromQL 2.x/3.x.
+namespace promql
+
+/// Maximum expression recursion depth to protect against pathological nesting.
+pub const MAX_DEPTH: u64 = 128u64
+
+/// Internal parser cursor state.
+priv struct Parser {
+    priv input: str,
+    priv tokens: Vec<Token>,
+    priv pos: u64,
+    priv depth: u64,
+    priv extra_funcs: Vec<FunctionSpec>,
+}
+
+/// Parse a PromQL query string into a validated `Expr` AST.
+pub fn parse(input: str) -> Expr fails { ParseError } {
+    let empty: Vec<FunctionSpec> = []
+    parse_with_functions(input, empty)?
+}
+
+/// Parse a PromQL query string with additional custom function definitions (e.g. Thanos `xrate`).
+pub fn parse_with_functions(input: str, extra_funcs: [FunctionSpec]) -> Expr fails { ParseError } {
+    validate_extra_functions(extra_funcs)?
+    let tokens: Vec<Token> = lex(input)?
+    let copied_funcs: Vec<FunctionSpec> = Vec.with_capacity<FunctionSpec>(extra_funcs.len())
+    for f in extra_funcs {
+        copied_funcs.push(f.clone())
+    }
+    let p: Parser = Parser {
+        input: input.clone(),
+        tokens: move tokens,
+        pos: 0u64,
+        depth: 0u64,
+        extra_funcs: move copied_funcs,
+    }
+    if p_peek(p).kind == .Eof {
+        fail .SyntaxError { pos: 0u64, message: "no expression found in input" }
+    }
+    let expr: Expr = parse_expr(mut p, 0u64)?
+    if p_peek(p).kind != .Eof {
+        let tok: Token = p_peek(p)
+        let txt: view str = token_slice(p.input, tok)
+        fail .SyntaxError { pos: tok.start, message: "unexpected token '$txt'" }
+    }
+    expr
+}
+
+@inline
+priv fn p_peek(p: Parser) -> Token {
+    if p.pos < p.tokens.len() {
+        p.tokens[p.pos]
+    } else {
+        Token { kind: .Eof, start: p.input.len(), end: p.input.len() }
+    }
+}
+
+@inline
+priv fn p_peek_at(p: Parser, offset: u64) -> Token {
+    let idx: u64 = p.pos + offset
+    if idx < p.tokens.len() {
+        p.tokens[idx]
+    } else {
+        Token { kind: .Eof, start: p.input.len(), end: p.input.len() }
+    }
+}
+
+@inline
+priv fn p_next(mut p: Parser) -> Token {
+    let tok: Token = p_peek(p)
+    if p.pos < p.tokens.len() {
+        p.pos += 1u64
+    }
+    tok
+}
+
+@inline
+priv fn p_enter(mut p: Parser) fails { ParseError } {
+    p.depth += 1u64
+    if p.depth > MAX_DEPTH {
+        fail .DepthLimitExceeded { max_depth: MAX_DEPTH }
+    }
+}
+
+@inline
+priv fn p_leave(mut p: Parser) {
+    if p.depth > 0u64 {
+        p.depth -= 1u64
+    }
+}
+
+/// Return `(left_bp, right_bp)` for binary operators according to Prometheus PromQL precedence:
+/// `or` (10) < `and`/`unless` (20) < comparisons (30) < `+`/`-` (40) < `*`/`/`/`%`/`atan2` (50) < unary (55) < `^` (60, right-assoc).
+priv fn binop_bp(k: TokenKind) -> Option<(u64, u64)> {
+    match k {
+        .Lor => .Some((10u64, 11u64)),
+        .Land | .Lunless => .Some((20u64, 21u64)),
+        .Eqlc | .Neq | .Lte | .Lss | .Gte | .Gtr => .Some((30u64, 31u64)),
+        .Add | .Sub => .Some((40u64, 41u64)),
+        .Mul | .Div | .Mod | .Atan2 => .Some((50u64, 51u64)),
+        .Pow => .Some((60u64, 60u64)),
+        _ => .None,
+    }
+}
+
+/// Pratt precedence-climbing expression parser.
+priv fn parse_expr(mut p: Parser, min_bp: u64) -> Expr fails { ParseError } {
+    p_enter(mut p)?
+    let lhs: Expr = parse_prefix(mut p)?
+
+    while true {
+        let tok: Token = p_peek(p)
+        let bp_opt: Option<(u64, u64)> = binop_bp(tok.kind)
+        let .Some(bp) = bp_opt else { break }
+        if bp.0 < min_bp { break }
+
+        let _op_tok: Token = p_next(mut p)
+        let op: BinOp = match bin_op_from_token(tok.kind) {
+            .Some(o) => o,
+            .None => fail .SyntaxError { pos: tok.start, message: "invalid binary operator" },
+        }
+        let modifier: Option<BinModifier> = parse_bin_modifier(mut p)?
+        let rhs: Expr = parse_expr(mut p, bp.1)?
+        lhs = validate_binary_expr(BinaryExpr {
+            op,
+            lhs: Box.new(move lhs),
+            rhs: Box.new(move rhs),
+            modifier: move modifier,
+        })?
+    }
+
+    p_leave(mut p)
+    lhs
+}
+
+/// Parse prefix unary `+`/`-` or primary + postfix (`[...]`, `offset`, `@`).
+priv fn parse_prefix(mut p: Parser) -> Expr fails { ParseError } {
+    let tok: Token = p_peek(p)
+    if tok.kind == .Add {
+        let _t: Token = p_next(mut p)
+        let inner: Expr = parse_expr(mut p, 55u64)?
+        let vt: ValueType = inner.value_type()
+        if vt != .Scalar && vt != .Vector {
+            let vts: str = vt.display()
+            fail .SemanticError {
+                message: "unary expression only allowed on expressions of type scalar or vector, got: $vts",
+            }
+        }
+        return inner
+    }
+    if tok.kind == .Sub {
+        let _t: Token = p_next(mut p)
+        let inner: Expr = parse_expr(mut p, 55u64)?
+        return make_unary_neg(move inner)?
+    }
+
+    let atom: Expr = parse_primary(mut p)?
+    parse_postfix(mut p, move atom)?
+}
+
+/// Construct and validate unary negation (folding `-NumberLiteral(v)` into `NumberLiteral(-v)`).
+priv fn make_unary_neg(move inner: Expr) -> Expr fails { ParseError } {
+    let vt: ValueType = inner.value_type()
+    if vt != .Scalar && vt != .Vector {
+        let vts: str = vt.display()
+        fail .SemanticError {
+            message: "unary expression only allowed on expressions of type scalar or vector, got: $vts",
+        }
+    }
+    match inner {
+        .NumberLiteral(v) => .NumberLiteral(-v),
+        other => .Unary(UnaryExpr { op: .Neg, expr: Box.new(move other) }),
+    }
+}
+
+/// Parse postfix range selectors `[5m]`, subqueries `[5m:1m]`, `offset`, and `@` modifiers.
+priv fn parse_postfix(mut p: Parser, move initial: Expr) -> Expr fails { ParseError } {
+    let expr: Expr = move initial
+    while true {
+        let tok: Token = p_peek(p)
+        if tok.kind == .LeftBracket {
+            let _lb: Token = p_next(mut p)
+            if p_peek(p).kind == .RightBracket {
+                fail .SyntaxError { pos: p_peek(p).start, message: "missing unit character in duration" }
+            }
+            let range_ms: i64 = parse_duration_token(mut p)?
+            if p_peek(p).kind == .Colon {
+                let _colon: Token = p_next(mut p)
+                let step_ms: Option<i64> = if p_peek(p).kind == .RightBracket {
+                    .None
+                } else {
+                    .Some(parse_duration_token(mut p)?)
+                }
+                expect_token(mut p, .RightBracket, "expected ']' to close subquery")?
+                let vt: ValueType = expr.value_type()
+                if vt != .Vector {
+                    let vts: str = vt.display()
+                    fail .SemanticError {
+                        message: "subquery is only allowed on vector, got $vts instead",
+                    }
+                }
+                expr = .Subquery(SubqueryExpr {
+                    expr: Box.new(move expr),
+                    range_ms,
+                    step_ms,
+                    offset: .None,
+                    at: .None,
+                })
+            } else {
+                expect_token(mut p, .RightBracket, "expected ']' to close range selector")?
+                expr = attach_range_selector(move expr, range_ms)?
+            }
+        } else if tok.kind == .Offset {
+            let _off_tok: Token = p_next(mut p)
+            if p_peek(p).kind == .Eof {
+                fail .SyntaxError {
+                    pos: p_peek(p).start,
+                    message: "unexpected end of input in offset, expected duration",
+                }
+            }
+            let neg: bool = false
+            if p_peek(p).kind == .Add {
+                let _plus: Token = p_next(mut p)
+            } else if p_peek(p).kind == .Sub {
+                let _minus: Token = p_next(mut p)
+                neg = true
+            }
+            let ms: i64 = parse_duration_token(mut p)?
+            let off: Offset = if neg { .Neg(ms) } else { .Pos(ms) }
+            expr = attach_offset(move expr, off)?
+        } else if tok.kind == .At {
+            let _at_tok: Token = p_next(mut p)
+            let next: Token = p_peek(p)
+            if next.kind == .Eof {
+                fail .SyntaxError {
+                    pos: next.start,
+                    message: "unexpected end of input in @, expected timestamp",
+                }
+            }
+            let at_mod: AtModifier = if next.kind == .Start || next.kind == .End {
+                let kw: Token = p_next(mut p)
+                expect_token(mut p, .LeftParen, "expected '(' after start/end in @ modifier")?
+                expect_token(mut p, .RightParen, "expected ')' after start/end in @ modifier")?
+                if kw.kind == .Start { .Start } else { .End }
+            } else {
+                let neg: bool = false
+                if next.kind == .Add {
+                    let _plus: Token = p_next(mut p)
+                } else if next.kind == .Sub {
+                    let _minus: Token = p_next(mut p)
+                    neg = true
+                }
+                let secs: f64 = parse_number_or_duration_f64(mut p)?
+                let signed_secs: f64 = if neg { -secs } else { secs }
+                AtModifier.from_secs(signed_secs)?
+            }
+            expr = attach_at(move expr, at_mod)?
+        } else {
+            break
+        }
+    }
+    expr
+}
+
+/// Attach a matrix range `[range]` to a `VectorSelector` (rejecting pre-existing `@` or `offset`).
+priv fn attach_range_selector(move expr: Expr, range_ms: i64) -> Expr fails { ParseError } {
+    match expr {
+        .VectorSelector(vs) => {
+            if vs.offset is .Some(_) {
+                fail .SemanticError { message: "no offset modifiers allowed before range" }
+            }
+            if vs.at is .Some(_) {
+                fail .SemanticError { message: "no @ modifiers allowed before range" }
+            }
+            .MatrixSelector(MatrixSelector { vs: move vs, range_ms })
+        },
+        _ => fail .SemanticError { message: "ranges only allowed for vector selectors" },
+    }
+}
+
+/// Attach an `Offset` modifier to a `VectorSelector`, `MatrixSelector`, or `Subquery`.
+priv fn attach_offset(move expr: Expr, off: Offset) -> Expr fails { ParseError } {
+    match expr {
+        .VectorSelector(vs) => {
+            if vs.offset is .Some(_) {
+                fail .SemanticError { message: "offset may not be set multiple times" }
+            }
+            vs.offset = .Some(off)
+            .VectorSelector(move vs)
+        },
+        .MatrixSelector(ms) => {
+            if ms.vs.offset is .Some(_) {
+                fail .SemanticError { message: "offset may not be set multiple times" }
+            }
+            ms.vs.offset = .Some(off)
+            .MatrixSelector(move ms)
+        },
+        .Subquery(sq) => {
+            if sq.offset is .Some(_) {
+                fail .SemanticError { message: "offset may not be set multiple times" }
+            }
+            sq.offset = .Some(off)
+            .Subquery(move sq)
+        },
+        _ => fail .SemanticError {
+            message: "offset modifier must be preceded by an vector selector or matrix selector or a subquery",
+        },
+    }
+}
+
+/// Attach an `AtModifier` to a `VectorSelector`, `MatrixSelector`, or `Subquery`.
+priv fn attach_at(move expr: Expr, at_mod: AtModifier) -> Expr fails { ParseError } {
+    match expr {
+        .VectorSelector(vs) => {
+            if vs.at is .Some(_) {
+                fail .SemanticError { message: "@ <timestamp> may not be set multiple times" }
+            }
+            vs.at = .Some(at_mod)
+            .VectorSelector(move vs)
+        },
+        .MatrixSelector(ms) => {
+            if ms.vs.at is .Some(_) {
+                fail .SemanticError { message: "@ <timestamp> may not be set multiple times" }
+            }
+            ms.vs.at = .Some(at_mod)
+            .MatrixSelector(move ms)
+        },
+        .Subquery(sq) => {
+            if sq.at is .Some(_) {
+                fail .SemanticError { message: "@ <timestamp> may not be set multiple times" }
+            }
+            sq.at = .Some(at_mod)
+            .Subquery(move sq)
+        },
+        _ => fail .SemanticError {
+            message: "@ modifier must be preceded by an vector selector or matrix selector or a subquery",
+        },
+    }
+}
+
+/// Parse a primary expression (literal, paren, aggregate, function call, or vector selector).
+priv fn parse_primary(mut p: Parser) -> Expr fails { ParseError } {
+    let tok: Token = p_peek(p)
+    let k: TokenKind = tok.kind
+
+    // Parenthesized expression
+    if k == .LeftParen {
+        let _lp: Token = p_next(mut p)
+        let inner: Expr = parse_expr(mut p, 0u64)?
+        expect_token(mut p, .RightParen, "expected ')'")?
+        return .Paren(Box.new(move inner))
+    }
+
+    // Numeric or standalone duration literal
+    if k == .Number || k == .Duration {
+        let v: f64 = parse_number_or_duration_f64(mut p)?
+        return .NumberLiteral(v)
+    }
+
+    // String literal
+    if k == .String {
+        let s_tok: Token = p_next(mut p)
+        let raw: str = token_text(p.input, s_tok)
+        let decoded: str = unquote_string(raw)?
+        return .StringLiteral(move decoded)
+    }
+
+    // Selector without bare metric name: `{...}`
+    if k == .LeftBrace {
+        let ms: Matchers = parse_label_matchers(mut p)?
+        return validate_vector_selector(VectorSelector {
+            name: .None,
+            matchers: move ms,
+            offset: .None,
+            at: .None,
+        })?
+    }
+
+    // Aggregator expression vs metric name (`sum(...)`, `sum by (...) (...)`, vs `sum` / `sum{...}`)
+    if k.is_aggregator() {
+        let next: Token = p_peek_at(p, 1u64)
+        if next.kind == .LeftParen || next.kind == .By || next.kind == .Without {
+            return parse_aggregate_expr(mut p)?
+        }
+        return parse_named_vector_selector(mut p)?
+    }
+
+    // Function call (`ident(...)`, `start()`, `end()`) vs metric name
+    if k == .Identifier || k == .Start || k == .End {
+        let next: Token = p_peek_at(p, 1u64)
+        if next.kind == .LeftParen {
+            return parse_function_call(mut p)?
+        }
+        return parse_named_vector_selector(mut p)?
+    }
+
+    // Metric name containing `:` or allowed keyword used as metric name
+    if k == .MetricIdentifier || k.is_metric_ident_keyword() {
+        return parse_named_vector_selector(mut p)?
+    }
+
+    let txt: view str = token_slice(p.input, tok)
+    fail .SyntaxError { pos: tok.start, message: "unexpected token '$txt'" }
+}
+
+/// Parse a `VectorSelector` starting with a metric identifier and optional `{matchers}`.
+priv fn parse_named_vector_selector(mut p: Parser) -> Expr fails { ParseError } {
+    let name_tok: Token = p_next(mut p)
+    let name: str = token_text(p.input, name_tok)
+    let ms: Matchers = if p_peek(p).kind == .LeftBrace {
+        parse_label_matchers(mut p)?
+    } else {
+        Matchers.empty()
+    }
+    validate_vector_selector(VectorSelector {
+        name: .Some(move name),
+        matchers: move ms,
+        offset: .None,
+        at: .None,
+    })?
+}
+
+/// Parse `{ matcher [,|or matcher]* [,] }`.
+priv fn parse_label_matchers(mut p: Parser) -> Matchers fails { ParseError } {
+    expect_token(mut p, .LeftBrace, "expected '{'")?
+    let ms: Matchers = Matchers.empty()
+
+    if p_peek(p).kind == .RightBrace {
+        let _rb: Token = p_next(mut p)
+        return ms
+    }
+    if p_peek(p).kind == .Comma {
+        fail .SyntaxError {
+            pos: p_peek(p).start,
+            message: "unexpected ',' in label matching, expected identifier or right_brace",
+        }
+    }
+
+    let first: Matcher = parse_one_label_matcher(mut p)?
+    ms.append(move first)
+
+    while true {
+        let sep: Token = p_peek(p)
+        if sep.kind == .Comma {
+            let _c: Token = p_next(mut p)
+            if p_peek(p).kind == .RightBrace {
+                break
+            }
+            let m: Matcher = parse_one_label_matcher(mut p)?
+            ms.append(move m)
+        } else if sep.kind == .Lor {
+            let _or_tok: Token = p_next(mut p)
+            if p_peek(p).kind == .RightBrace || p_peek(p).kind == .Lor {
+                fail .SyntaxError { pos: p_peek(p).start, message: "invalid promql query" }
+            }
+            let m: Matcher = parse_one_label_matcher(mut p)?
+            ms.append_or(move m)
+        } else {
+            break
+        }
+    }
+
+    expect_token(mut p, .RightBrace, "invalid promql query")?
+    ms
+}
+
+/// Parse one label matcher: `ident op "val"`, `"label" op "val"`, or PromQL 3 `"metric.name"`.
+priv fn parse_one_label_matcher(mut p: Parser) -> Matcher fails { ParseError } {
+    let tok: Token = p_peek(p)
+    if tok.kind == .String {
+        let s_tok: Token = p_next(mut p)
+        let label_or_metric: str = unquote_string(token_text(p.input, s_tok))?
+        let next: Token = p_peek(p)
+        if next.kind is .Assign | .Neq | .EqlRegex | .NeqRegex {
+            let op: MatchOp = parse_match_op(mut p)?
+            let val: str = parse_matcher_value(mut p)?
+            return Matcher.checked(op, label_or_metric, val)?
+        }
+        // Standalone quoted UTF-8 metric name shorthand: `{"some.metric"}` == `{__name__="some.metric"}`
+        return Matcher { op: .Equal, name: METRIC_NAME_LABEL, value: move label_or_metric }
+    }
+
+    if tok.kind == .Identifier {
+        let id_tok: Token = p_next(mut p)
+        let label_name: str = token_text(p.input, id_tok)
+        let next: Token = p_peek(p)
+        if !(next.kind is .Assign | .Neq | .EqlRegex | .NeqRegex) {
+            fail .SyntaxError {
+                pos: next.start,
+                message: "invalid label matcher, expected label matching operator after '$label_name'",
+            }
+        }
+        let op: MatchOp = parse_match_op(mut p)?
+        let val: str = parse_matcher_value(mut p)?
+        return Matcher.checked(op, label_name, val)?
+    }
+
+    fail .SyntaxError { pos: tok.start, message: "invalid promql query" }
+}
+
+priv fn parse_match_op(mut p: Parser) -> MatchOp fails { ParseError } {
+    let tok: Token = p_next(mut p)
+    match tok.kind {
+        .Assign => .Equal,
+        .Neq => .NotEqual,
+        .EqlRegex => .Re,
+        .NeqRegex => .NotRe,
+        _ => fail .SyntaxError { pos: tok.start, message: "expected label matching operator" },
+    }
+}
+
+priv fn parse_matcher_value(mut p: Parser) -> str fails { ParseError } {
+    let tok: Token = p_peek(p)
+    if tok.kind == .String {
+        let s_tok: Token = p_next(mut p)
+        return unquote_string(token_text(p.input, s_tok))?
+    }
+    if tok.kind is .Assign | .Neq | .EqlRegex | .NeqRegex {
+        let op_s: str = tok.kind.display()
+        fail .SyntaxError { pos: tok.start, message: "unexpected '$op_s' in label matching, expected string" }
+    }
+    if tok.kind == .Identifier {
+        let id: view str = token_slice(p.input, tok)
+        fail .SyntaxError { pos: tok.start, message: "unexpected identifier '$id' in label matching, expected string" }
+    }
+    fail .SyntaxError { pos: tok.start, message: "expected string in label matching" }
+}
+
+/// Parse an aggregation expression: `<op> [by|without (...)] (args)` or `<op> (args) [by|without (...)]`.
+priv fn parse_aggregate_expr(mut p: Parser) -> Expr fails { ParseError } {
+    let op_tok: Token = p_next(mut p)
+    let op: AggOp = match agg_op_from_token(op_tok.kind) {
+        .Some(a) => a,
+        .None => fail .SyntaxError { pos: op_tok.start, message: "expected aggregation operator" },
+    }
+
+    let leading_mod: Option<LabelModifier> = if p_peek(p).kind == .By || p_peek(p).kind == .Without {
+        .Some(parse_agg_modifier(mut p)?)
+    } else {
+        .None
+    }
+
+    let call_body: (Vec<Expr>, bool) = parse_call_args(mut p)?
+    let args: Vec<Expr> = move call_body.0
+
+    let modifier: Option<LabelModifier> = if p_peek(p).kind == .By || p_peek(p).kind == .Without {
+        if leading_mod is .Some(_) {
+            fail .SyntaxError { pos: p_peek(p).start, message: "duplicate aggregation modifier" }
+        }
+        .Some(parse_agg_modifier(mut p)?)
+    } else {
+        move leading_mod
+    }
+
+    validate_aggregate_expr(op, move modifier, move args)?
+}
+
+priv fn parse_agg_modifier(mut p: Parser) -> LabelModifier fails { ParseError } {
+    let kw: Token = p_next(mut p)
+    let labels: Vec<str> = parse_grouping_labels(mut p)?
+    if kw.kind == .By {
+        .By(move labels)
+    } else {
+        .Without(move labels)
+    }
+}
+
+/// Parse a function call `name(arg1, arg2, ...)`.
+priv fn parse_function_call(mut p: Parser) -> Expr fails { ParseError } {
+    let name_tok: Token = p_next(mut p)
+    let name: str = if name_tok.kind == .Start {
+        "start"
+    } else if name_tok.kind == .End {
+        "end"
+    } else {
+        token_text(p.input, name_tok)
+    }
+
+    let call_body: (Vec<Expr>, bool) = parse_call_args(mut p)?
+    let args: Vec<Expr> = move call_body.0
+    let second_arg_unary_plus: bool = call_body.1
+
+    let spec: FunctionSpec = match lookup_function(name, p.extra_funcs.view_of()) {
+        .Some(f) => f,
+        .None => fail .SemanticError { message: "unknown function with name '$name'" },
+    }
+
+    validate_call(spec, move args, second_arg_unary_plus)?
+}
+
+/// Parse `( [expr (, expr)*] )`, returning `(args, second_arg_started_with_unary_plus)`.
+priv fn parse_call_args(mut p: Parser) -> (Vec<Expr>, bool) fails { ParseError } {
+    expect_token(mut p, .LeftParen, "expected '('")?
+    let args: Vec<Expr> = []
+    let second_arg_unary_plus: bool = false
+
+    if p_peek(p).kind == .RightParen {
+        let _rp: Token = p_next(mut p)
+        return (move args, false)
+    }
+
+    while true {
+        let starts_plus: bool = p_peek(p).kind == .Add
+        let arg: Expr = parse_expr(mut p, 0u64)?
+        if args.len() == 1u64 {
+            second_arg_unary_plus = starts_plus
+        }
+        args.push(move arg)
+
+        if p_peek(p).kind == .Comma {
+            let _c: Token = p_next(mut p)
+            if p_peek(p).kind == .RightParen {
+                fail .SyntaxError {
+                    pos: p_peek(p).start,
+                    message: "trailing commas not allowed in function call args",
+                }
+            }
+        } else {
+            break
+        }
+    }
+
+    expect_token(mut p, .RightParen, "expected ')'")?
+    (move args, second_arg_unary_plus)
+}
+
+/// Parse binary operator modifiers: `[bool] [on|ignoring (labels) [group_left|group_right [(labels)]]] [fill*(val)]`.
+priv fn parse_bin_modifier(mut p: Parser) -> Option<BinModifier> fails { ParseError } {
+    let has_any: bool = false
+    let return_bool: bool = false
+    let matching: Option<VectorMatchGrouping> = .None
+    let card: VectorMatchCardinality = .OneToOne
+    let fill_values: Option<VectorMatchFillValues> = .None
+
+    // 1. Optional `bool`
+    if p_peek(p).kind == .Bool {
+        let _b: Token = p_next(mut p)
+        return_bool = true
+        has_any = true
+    }
+
+    // 2. Reject bare `group_left`/`group_right` without `on`/`ignoring`
+    if p_peek(p).kind == .GroupLeft {
+        fail .SyntaxError { pos: p_peek(p).start, message: "unexpected <group_left>" }
+    }
+    if p_peek(p).kind == .GroupRight {
+        fail .SyntaxError { pos: p_peek(p).start, message: "unexpected <group_right>" }
+    }
+
+    // 3. Optional `on (...)` or `ignoring (...)`
+    if p_peek(p).kind == .On || p_peek(p).kind == .Ignoring {
+        let kw: Token = p_next(mut p)
+        let labels: Vec<str> = parse_grouping_labels(mut p)?
+        matching = if kw.kind == .On {
+            .Some(.On(move labels))
+        } else {
+            .Some(.Ignoring(move labels))
+        }
+        has_any = true
+
+        // 4. Optional `group_left [(labels)]` or `group_right [(labels)]`
+        if p_peek(p).kind == .GroupLeft || p_peek(p).kind == .GroupRight {
+            let gkw: Token = p_next(mut p)
+            let include_labels: Vec<str> = if p_peek(p).kind == .LeftParen {
+                parse_grouping_labels(mut p)?
+            } else {
+                []
+            }
+            card = if gkw.kind == .GroupLeft {
+                .ManyToOne(move include_labels)
+            } else {
+                .OneToMany(move include_labels)
+            }
+        }
+    }
+
+    // 5. Optional Prometheus 3.x fill modifiers: `fill(x)` | `fill_left(x)` | `fill_right(x)`
+    if p_peek(p).kind == .Fill {
+        let _f: Token = p_next(mut p)
+        let v: f64 = parse_fill_value(mut p)?
+        fill_values = .Some(VectorMatchFillValues { lhs: .Some(v), rhs: .Some(v) })
+        has_any = true
+    } else if p_peek(p).kind == .FillLeft {
+        let _fl: Token = p_next(mut p)
+        let lv: f64 = parse_fill_value(mut p)?
+        let rv: Option<f64> = if p_peek(p).kind == .FillRight {
+            let _fr: Token = p_next(mut p)
+            .Some(parse_fill_value(mut p)?)
+        } else {
+            .None
+        }
+        fill_values = .Some(VectorMatchFillValues { lhs: .Some(lv), rhs: rv })
+        has_any = true
+    } else if p_peek(p).kind == .FillRight {
+        let _fr: Token = p_next(mut p)
+        let rv: f64 = parse_fill_value(mut p)?
+        let lv: Option<f64> = if p_peek(p).kind == .FillLeft {
+            let _fl: Token = p_next(mut p)
+            .Some(parse_fill_value(mut p)?)
+        } else {
+            .None
+        }
+        fill_values = .Some(VectorMatchFillValues { lhs: lv, rhs: .Some(rv) })
+        has_any = true
+    }
+
+    if !has_any {
+        return .None
+    }
+    .Some(BinModifier { card: move card, matching: move matching, return_bool, fill_values })
+}
+
+/// Parse `fill(...)` numeric argument: `( [+|-] NUMBER )`.
+priv fn parse_fill_value(mut p: Parser) -> f64 fails { ParseError } {
+    expect_token(mut p, .LeftParen, "expected '(' for fill value")?
+    let neg: bool = false
+    if p_peek(p).kind == .Add {
+        let _plus: Token = p_next(mut p)
+    } else if p_peek(p).kind == .Sub {
+        let _minus: Token = p_next(mut p)
+        neg = true
+    }
+    let tok: Token = p_peek(p)
+    if tok.kind != .Number {
+        fail .SyntaxError { pos: tok.start, message: "Number expected for fill value" }
+    }
+    let _nt: Token = p_next(mut p)
+    let v: f64 = parse_number(token_text(p.input, tok))?
+    expect_token(mut p, .RightParen, "expected ')' after fill value")?
+    if neg { -v } else { v }
+}
+
+/// Parse `( [label (, label)* [,]] )` with duplicate label rejection and UTF-8 string label support.
+priv fn parse_grouping_labels(mut p: Parser) -> Vec<str> fails { ParseError } {
+    expect_token(mut p, .LeftParen, "expected '(' before label list")?
+    let labels: Vec<str> = []
+
+    if p_peek(p).kind == .RightParen {
+        let _rp: Token = p_next(mut p)
+        return labels
+    }
+
+    while true {
+        let label: str = parse_one_grouping_label(mut p)?
+        for existing in labels {
+            if existing == label {
+                fail .SemanticError {
+                    message: "duplicate label name '$label' in grouping clause",
+                }
+            }
+        }
+        labels.push(move label)
+
+        if p_peek(p).kind == .Comma {
+            let _c: Token = p_next(mut p)
+            if p_peek(p).kind == .RightParen {
+                break
+            }
+        } else {
+            break
+        }
+    }
+
+    expect_token(mut p, .RightParen, "expected ')' after label list")?
+    labels
+}
+
+priv fn parse_one_grouping_label(mut p: Parser) -> str fails { ParseError } {
+    let tok: Token = p_peek(p)
+    if tok.kind == .String {
+        let s_tok: Token = p_next(mut p)
+        return unquote_string(token_text(p.input, s_tok))?
+    }
+    if tok.kind == .Identifier || tok.kind == .MetricIdentifier || tok.kind.is_maybe_label_keyword() {
+        let id_tok: Token = p_next(mut p)
+        let label: str = token_text(p.input, id_tok)
+        if !is_valid_label(label) {
+            fail .SemanticError { message: "$label is not valid label in grouping opts" }
+        }
+        return label
+    }
+    fail .SyntaxError { pos: tok.start, message: "invalid promql query" }
+}
+
+/// Parse a `Duration` or `Number` token as duration milliseconds.
+priv fn parse_duration_token(mut p: Parser) -> i64 fails { ParseError } {
+    let tok: Token = p_peek(p)
+    if tok.kind == .Duration || tok.kind == .Number {
+        let _t: Token = p_next(mut p)
+        let raw: str = token_text(p.input, tok)
+        return parse_duration(raw)?
+    }
+    fail .SyntaxError { pos: tok.start, message: "expected duration" }
+}
+
+/// Parse a `Number` or `Duration` token as `f64` (durations convert to seconds).
+priv fn parse_number_or_duration_f64(mut p: Parser) -> f64 fails { ParseError } {
+    let tok: Token = p_peek(p)
+    if tok.kind == .Number {
+        let _t: Token = p_next(mut p)
+        let raw: str = token_text(p.input, tok)
+        return parse_number(raw)?
+    }
+    if tok.kind == .Duration {
+        let _t: Token = p_next(mut p)
+        let raw: str = token_text(p.input, tok)
+        let ms: i64 = parse_duration(raw)?
+        return ms.to_f64() / 1000.0
+    }
+    fail .SyntaxError { pos: tok.start, message: "expected number" }
+}
+
+priv fn expect_token(mut p: Parser, expected: TokenKind, err_msg: str) fails { ParseError } {
+    let tok: Token = p_peek(p)
+    if tok.kind != expected {
+        fail .SyntaxError { pos: tok.start, message: err_msg.clone() }
+    }
+    let _t: Token = p_next(mut p)
+}
+
+// ============================================================================
+// Semantic AST Validators
+// ============================================================================
+
+priv fn expect_value_type(expected: ValueType, actual: ValueType, context: str) fails { ParseError } {
+    if actual != expected {
+        let exp_s: str = expected.display()
+        let act_s: str = actual.display()
+        fail .SemanticError {
+            message: "expected type $exp_s in $context, got $act_s",
+        }
+    }
+}
+
+priv fn validate_vector_selector(move vs: VectorSelector) -> Expr fails { ParseError } {
+    match vs.name {
+        .Some(ref_name) => {
+            if vs.matchers.find_value(METRIC_NAME_LABEL) is .Some(val) {
+                fail .SemanticError {
+                    message: "metric name must not be set twice: '$ref_name' or '$val'",
+                }
+            }
+            .VectorSelector(move vs)
+        },
+        .None => {
+            if vs.matchers.matches_empty_only()? {
+                fail .SemanticError {
+                    message: "vector selector must contain at least one non-empty matcher",
+                }
+            }
+            .VectorSelector(move vs)
+        },
+    }
+}
+
+priv fn validate_binary_expr(move ex: BinaryExpr) -> Expr fails { ParseError } {
+    let lhs_t: ValueType = ex.lhs.view().value_type()
+    let rhs_t: ValueType = ex.rhs.view().value_type()
+
+    let return_bool: bool = match ex.modifier {
+        .Some(m) => m.return_bool,
+        .None => false,
+    }
+    if return_bool && !ex.op.is_comparison() {
+        fail .SemanticError { message: "bool modifier can only be used on comparison operators" }
+    }
+    if ex.op.is_comparison() && lhs_t == .Scalar && rhs_t == .Scalar && !return_bool {
+        fail .SemanticError { message: "comparisons between scalars must use BOOL modifier" }
+    }
+
+    // For `on (...)`, no label may appear in both `on` and `group_left`/`group_right`.
+    if ex.modifier is .Some(m) {
+        if m.matching is .Some(.On(on_labels)) {
+            let group_labels_opt: Option<[str]> = match m.card {
+                .ManyToOne(gl) => .Some(gl.view_of()),
+                .OneToMany(gl) => .Some(gl.view_of()),
+                _ => .None,
+            }
+            if group_labels_opt is .Some(group_labels) {
+                for gl in group_labels {
+                    for ol in on_labels {
+                        if gl == ol {
+                            fail .SemanticError {
+                                message: "label '$gl' must not occur in ON and GROUP clause at once",
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if ex.op.is_set_op() {
+        let op_s: str = ex.op.display()
+        if lhs_t == .Scalar || rhs_t == .Scalar {
+            fail .SemanticError {
+                message: "set operator '$op_s' not allowed in binary scalar expression",
+            }
+        }
+        if ex.modifier is .Some(m) {
+            if m.card is .ManyToOne(_) | .OneToMany(_) {
+                fail .SemanticError {
+                    message: "no grouping allowed for '$op_s' operation",
+                }
+            }
+        }
+        // Set operators always have ManyToMany cardinality.
+        match ex.modifier {
+            .Some(m) => {
+                let updated: BinModifier = BinModifier {
+                    card: if m.card == .OneToOne { .ManyToMany } else { m.card.clone() },
+                    matching: m.matching.clone(),
+                    return_bool: m.return_bool,
+                    fill_values: m.fill_values,
+                }
+                ex.modifier = .Some(move updated)
+            },
+            .None => {
+                ex.modifier = .Some(BinModifier { card: .ManyToMany })
+            },
+        }
+    }
+
+    if (lhs_t != .Scalar && lhs_t != .Vector) || (rhs_t != .Scalar && rhs_t != .Vector) {
+        fail .SemanticError {
+            message: "binary expression must contain only scalar and instant vector types",
+        }
+    }
+
+    if lhs_t != .Vector || rhs_t != .Vector {
+        if ex.modifier is .Some(m) {
+            let has_nonempty_matching: bool = match m.matching {
+                .Some(.On(ls)) => !ls.is_empty(),
+                .Some(.Ignoring(ls)) => !ls.is_empty(),
+                .None => false,
+            }
+            let has_group: bool = m.card is .ManyToOne(_) | .OneToMany(_)
+            if has_nonempty_matching || has_group {
+                fail .SemanticError { message: "vector matching only allowed between vectors" }
+            }
+        }
+    }
+
+    .Binary(move ex)
+}
+
+priv fn validate_aggregate_expr(
+    op: AggOp,
+    move modifier: Option<LabelModifier>,
+    move args: Vec<Expr>,
+) -> Expr fails { ParseError } {
+    let op_s: str = op.display()
+    if args.is_empty() {
+        fail .SemanticError { message: "no arguments for aggregate expression '$op_s' provided" }
+    }
+    let expected_count: u64 = if op.has_param() { 2u64 } else { 1u64 }
+    let actual_count: u64 = args.len()
+    if actual_count != expected_count {
+        fail .SemanticError {
+            message: "wrong number of arguments for aggregate expression provided, expected $expected_count, got $actual_count",
+        }
+    }
+
+    let target: Expr = args.pop() catch {
+        std.NotFound => fail .SemanticError {
+            message: "aggregate operation needs a single instant vector parameter, but found none",
+        }
+    }
+    let param: Option<Box<Expr>> = if op.has_param() {
+        let p_expr: Expr = args.pop() catch {
+            std.NotFound => fail .SemanticError {
+                message: "wrong number of arguments for aggregate expression provided",
+            }
+        }
+        if op == .CountValues {
+            expect_value_type(.String, p_expr.value_type(), "aggregation expression")?
+        } else {
+            expect_value_type(.Scalar, p_expr.value_type(), "aggregation expression")?
+        }
+        .Some(Box.new(move p_expr))
+    } else {
+        .None
+    }
+
+    expect_value_type(.Vector, target.value_type(), "aggregation expression")?
+    .Aggregate(AggregateExpr {
+        op,
+        expr: Box.new(move target),
+        param: move param,
+        modifier: move modifier,
+    })
+}
+
+priv fn validate_call(
+    spec: FunctionSpec,
+    move args: Vec<Expr>,
+    second_arg_unary_plus: bool,
+) -> Expr fails { ParseError } {
+    let name: str = spec.name.clone()
+    let nargs: u64 = spec.arg_types.len()
+    let actual: u64 = args.len()
+
+    // Check arity using exact Prometheus variadic rules
+    if spec.variadic == 0i32 {
+        if nargs != actual {
+            fail .SemanticError {
+                message: "expected $nargs argument(s) in call to '$name', got $actual",
+            }
+        }
+    } else {
+        let min_args: u64 = if nargs > 0u64 { nargs - 1u64 } else { 0u64 }
+        if actual < min_args {
+            fail .SemanticError {
+                message: "expected at least $min_args argument(s) in call to '$name', got $actual",
+            }
+        }
+        if spec.variadic > 0i32 {
+            let max_args: u64 = min_args + spec.variadic.to_u64()
+            if actual > max_args {
+                fail .SemanticError {
+                    message: "expected at most $max_args argument(s) in call to '$name', got $actual",
+                }
+            }
+        }
+    }
+
+    // Prometheus documentation special cases: `exp(+Inf|NaN)`, `ln/log2/log10(<=0|+Inf|NaN)`
+    if name == "exp" && actual == 1u64 {
+        if args[0u64].scalar_literal() is .Some(v) {
+            if std.f64.is_nan(v) || std.f64.is_infinite(v) {
+                return .Call(Call { func_name: move name, return_type: spec.return_type, args: move args })
+            }
+        }
+    } else if (name == "ln" || name == "log2" || name == "log10") && actual == 1u64 {
+        if args[0u64].scalar_literal() is .Some(v) {
+            if std.f64.is_nan(v) || std.f64.is_infinite(v) || v <= 0.0 {
+                return .Call(Call { func_name: move name, return_type: spec.return_type, args: move args })
+            }
+        }
+    }
+
+    // Check argument types
+    let ctx: str = "call to function '$name'"
+    for i in 0u64..actual {
+        let exp_idx: u64 = if i < nargs { i } else { nargs - 1u64 }
+        expect_value_type(spec.arg_types[exp_idx], args[i].value_type(), ctx)?
+    }
+
+    // Special check for Prometheus 3.x `info()`: 2nd arg must be bare label selectors `{...}` without metric name or unary `+`
+    if name == "info" && actual >= 2u64 {
+        if second_arg_unary_plus {
+            fail .SemanticError { message: "expected label selectors only" }
+        }
+        match args[1u64] {
+            .VectorSelector(vs) => {
+                if vs.name is .Some(_) {
+                    fail .SemanticError { message: "expected label selectors only, got vector selector instead" }
+                }
+            },
+            _ => fail .SemanticError { message: "expected label selectors only" },
+        }
+    }
+
+    .Call(Call { func_name: move name, return_type: spec.return_type, args: move args })
+}

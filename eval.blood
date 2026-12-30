@@ -1,0 +1,1852 @@
+/// In-memory instant PromQL evaluator supporting selectors, regex matchers, binary vector matching,
+/// all 14 aggregations, range/over_time functions, histogram quantiles, subqueries, and math functions.
+namespace promql
+
+/// A single `(name, value)` metric label pair.
+@derive(Eq, Ord, Show)
+pub struct LabelPair {
+    pub name: str,
+    pub value: str,
+}
+
+/// A single `(ts_ms, value)` time-series data point.
+@derive(Copy, Show)
+pub struct Sample {
+    pub ts_ms: i64,
+    pub value: f64,
+}
+
+impl Eq for Sample {
+    fn eq(a: Self, b: Self) -> bool {
+        a.ts_ms == b.ts_ms && f64_ast_eq(a.value, b.value)
+    }
+}
+
+/// One time series stored inside `InMemoryStore`.
+@derive(Eq, Show)
+pub struct MetricSeries {
+    pub labels: Vec<LabelPair>,
+    pub samples: Vec<Sample>,
+}
+
+/// Construct a canonicalized `MetricSeries` with sorted labels and ascending timestamps.
+pub fn MetricSeries.new(
+    metric_name: str,
+    move extra_labels: Vec<LabelPair>,
+    move samples: Vec<Sample>,
+) -> MetricSeries {
+    let labels: Vec<LabelPair> = move extra_labels
+    if !metric_name.is_empty() {
+        labels_set(mut labels, METRIC_NAME_LABEL, metric_name)
+    }
+    canonicalize_labels(mut labels)
+    sort_samples_by_ts(mut samples)
+    MetricSeries { labels: move labels, samples: move samples }
+}
+
+/// In-memory time series store for instant PromQL evaluation.
+pub struct InMemoryStore {
+    pub series: Vec<MetricSeries>,
+    pub lookback_delta_ms: i64 = 300_000i64,
+}
+
+/// Create an empty `InMemoryStore` with the Prometheus default 5-minute lookback delta.
+pub fn InMemoryStore.new() -> InMemoryStore {
+    InMemoryStore { series: [], lookback_delta_ms: 300_000i64 }
+}
+
+/// Create an empty `InMemoryStore` with a custom lookback delta in milliseconds.
+pub fn InMemoryStore.with_lookback(lookback_delta_ms: i64) -> InMemoryStore {
+    InMemoryStore { series: [], lookback_delta_ms }
+}
+
+/// Append a pre-built `MetricSeries` into the store.
+pub fn InMemoryStore.add_series(mut store: InMemoryStore, move s: MetricSeries) {
+    store.series.push(move s)
+}
+
+/// Convenience helper: add a metric series from raw `(label, value)` and `(ts_ms, value)` tuples.
+pub fn InMemoryStore.add_metric(
+    mut store: InMemoryStore,
+    metric_name: str,
+    move raw_labels: Vec<(str, str)>,
+    move raw_samples: Vec<(i64, f64)>,
+) {
+    let labels: Vec<LabelPair> = Vec.with_capacity<LabelPair>(raw_labels.len() + 1u64)
+    for kv in move raw_labels {
+        labels.push(LabelPair { name: move kv.0, value: move kv.1 })
+    }
+    let samples: Vec<Sample> = Vec.with_capacity<Sample>(raw_samples.len())
+    for pt in move raw_samples {
+        samples.push(Sample { ts_ms: pt.0, value: pt.1 })
+    }
+    store.series.push(MetricSeries.new(metric_name, move labels, move samples))
+}
+
+/// One instant vector element produced by evaluation.
+@derive(Show)
+pub struct InstantSample {
+    pub labels: Vec<LabelPair>,
+    pub ts_ms: i64,
+    pub value: f64,
+}
+
+impl Eq for InstantSample {
+    fn eq(a: Self, b: Self) -> bool {
+        a.labels == b.labels && a.ts_ms == b.ts_ms && f64_ast_eq(a.value, b.value)
+    }
+}
+
+/// One range vector (matrix) series produced by evaluation.
+@derive(Eq, Show)
+pub struct RangeSeries {
+    pub labels: Vec<LabelPair>,
+    pub samples: Vec<Sample>,
+}
+
+/// Evaluated PromQL value at an instant timestamp.
+@derive(Show)
+pub enum EvalValue {
+    Scalar(f64),
+    String(str),
+    Vector(Vec<InstantSample>),
+    Matrix(Vec<RangeSeries>),
+}
+
+impl Eq for EvalValue {
+    fn eq(a: Self, b: Self) -> bool {
+        match (a, b) {
+            (.Scalar(x), .Scalar(y)) => f64_ast_eq(x, y),
+            (.String(x), .String(y)) => x == y,
+            (.Vector(x), .Vector(y)) => x == y,
+            (.Matrix(x), .Matrix(y)) => x == y,
+            _ => false,
+        }
+    }
+}
+
+/// Parse and evaluate a PromQL query string at `eval_ts_ms` against `store`.
+pub fn eval_instant_query(
+    query: str,
+    store: InMemoryStore,
+    eval_ts_ms: i64,
+) -> EvalValue fails { ParseError, EvalError } {
+    let expr: Expr = parse(query)?
+    eval_instant(expr, store, eval_ts_ms)?
+}
+
+/// Evaluate a parsed PromQL `Expr` at `eval_ts_ms` against `store`.
+pub fn eval_instant(
+    expr: Expr,
+    store: InMemoryStore,
+    eval_ts_ms: i64,
+) -> EvalValue fails { EvalError } {
+    match expr {
+        .NumberLiteral(v) => .Scalar(v),
+        .StringLiteral(s) => .String(s.clone()),
+        .Paren(inner) => eval_instant(inner.view(), store, eval_ts_ms)?,
+        .Unary(u) => eval_unary(u, store, eval_ts_ms)?,
+        .VectorSelector(vs) => eval_vector_selector(vs, store, eval_ts_ms)?,
+        .MatrixSelector(ms) => eval_matrix_selector(ms, store, eval_ts_ms)?,
+        .Subquery(sq) => eval_subquery(sq, store, eval_ts_ms)?,
+        .Binary(b) => eval_binary(b, store, eval_ts_ms)?,
+        .Aggregate(a) => eval_aggregate(a, store, eval_ts_ms)?,
+        .Call(c) => eval_call(c, store, eval_ts_ms)?,
+    }
+}
+
+// ============================================================================
+// Label & Key Helpers
+// ============================================================================
+
+priv fn deterministic_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x70u8, 0x72u8, 0x6Fu8, 0x6Du8, 0x71u8, 0x6Cu8, 0x5Fu8, 0x62u8,
+        0x6Cu8, 0x6Fu8, 0x6Fu8, 0x64u8, 0x5Fu8, 0x30u8, 0x31u8, 0x30u8,
+    ])
+}
+
+/// Look up a label value by name (returns `""` if absent, per Prometheus semantics).
+pub fn label_get(labels: [LabelPair], name: str) -> str {
+    for lp in labels {
+        if lp.name == name { return lp.value.clone() }
+    }
+    ""
+}
+
+priv fn sort_samples_by_ts(mut samples: Vec<Sample>) {
+    samples.sort_by { (a: Sample, b: Sample) -> Ordering =>
+        if a.ts_ms < b.ts_ms { .Less } else if a.ts_ms > b.ts_ms { .Greater } else { .Equal }
+    }
+}
+
+priv fn canonicalize_labels(mut labels: Vec<LabelPair>) {
+    labels.sort_by { (a: LabelPair, b: LabelPair) -> Ordering => std.text.cmp(a.name, b.name) }
+    // Deduplicate identical label names (keeping last) and drop empty-valued labels
+    let taken: Vec<LabelPair> = std.mem.take(mut labels)
+    let out: Vec<LabelPair> = Vec.with_capacity<LabelPair>(taken.len())
+    for lp in move taken {
+        if lp.value.is_empty() { continue }
+        if !out.is_empty() && out[out.len() - 1u64].name == lp.name {
+            let _prev: LabelPair = out.pop() catch { std.NotFound => LabelPair { name: "", value: "" } }
+        }
+        out.push(move lp)
+    }
+    labels = move out
+}
+
+priv fn labels_set(mut labels: Vec<LabelPair>, name: str, value: str) {
+    let found: bool = for lp in mut labels {
+        if lp.name == name {
+            lp.value = value.clone()
+            break true
+        }
+    } else {
+        false
+    }
+    if !found && !value.is_empty() {
+        labels.push(LabelPair { name: name.clone(), value: value.clone() })
+    }
+    canonicalize_labels(mut labels)
+}
+
+priv fn labels_drop_name(labels: [LabelPair]) -> Vec<LabelPair> {
+    let out: Vec<LabelPair> = Vec.with_capacity<LabelPair>(labels.len())
+    for lp in labels {
+        if lp.name != METRIC_NAME_LABEL {
+            out.push(lp.clone())
+        }
+    }
+    out
+}
+
+priv fn str_in_slice(needle: str, haystack: [str]) -> bool {
+    for item in haystack {
+        if item == needle { return true }
+    }
+    false
+}
+
+priv fn labels_project_by(labels: [LabelPair], keep: [str]) -> Vec<LabelPair> {
+    let out: Vec<LabelPair> = Vec.with_capacity<LabelPair>(keep.len())
+    for lp in labels {
+        if str_in_slice(lp.name, keep) {
+            out.push(lp.clone())
+        }
+    }
+    canonicalize_labels(mut out)
+    out
+}
+
+priv fn labels_project_without(labels: [LabelPair], drop: [str], also_drop_name: bool) -> Vec<LabelPair> {
+    let out: Vec<LabelPair> = Vec.with_capacity<LabelPair>(labels.len())
+    for lp in labels {
+        if also_drop_name && lp.name == METRIC_NAME_LABEL { continue }
+        if !str_in_slice(lp.name, drop) {
+            out.push(lp.clone())
+        }
+    }
+    canonicalize_labels(mut out)
+    out
+}
+
+/// Collision-free canonical key for a sorted label set (`len:name=len:value;...`).
+priv fn labels_key(labels: [LabelPair]) -> str {
+    let out: str = ""
+    for lp in labels {
+        std.text.push_u64(mut out, lp.name.len())
+        out.push(":")
+        out.push(lp.name)
+        out.push("=")
+        std.text.push_u64(mut out, lp.value.len())
+        out.push(":")
+        out.push(lp.value)
+        out.push(";")
+    }
+    out
+}
+
+// ============================================================================
+// Selectors & Subqueries
+// ============================================================================
+
+priv fn resolve_eval_ts(base_ts: i64, at_opt: Option<AtModifier>, off_opt: Option<Offset>) -> i64 {
+    let ts: i64 = match at_opt {
+        .Some(.Timestamp(secs)) => std.f64.round(secs * 1000.0).to_i64(),
+        .Some(.Start) => base_ts,
+        .Some(.End) => base_ts,
+        .None => base_ts,
+    }
+    match off_opt {
+        .Some(off) => ts - off.signed_ms(),
+        .None => ts,
+    }
+}
+
+priv fn eval_matcher_on_value(m: Matcher, val: str) -> bool fails { EvalError } {
+    match m.op {
+        .Equal => m.value == val,
+        .NotEqual => m.value != val,
+        .Re => {
+            let re: regex.Matcher = compile_promql_regex(m.value) catch {
+                ParseError.RegexError { pattern, message } => fail .RegexError { pattern, message },
+                ParseError.LexError { pos: _, message } => fail .RegexError { pattern: m.value.clone(), message },
+                ParseError.SyntaxError { pos: _, message } => fail .RegexError { pattern: m.value.clone(), message },
+                ParseError.SemanticError { message } => fail .RegexError { pattern: m.value.clone(), message },
+                ParseError.DurationError { message } => fail .RegexError { pattern: m.value.clone(), message },
+                ParseError.NumberError { message } => fail .RegexError { pattern: m.value.clone(), message },
+                ParseError.DepthLimitExceeded { max_depth: _ } => fail .RegexError { pattern: m.value.clone(), message: "regex error" },
+            }
+            re.matches(val)
+        },
+        .NotRe => {
+            let re: regex.Matcher = compile_promql_regex(m.value) catch {
+                ParseError.RegexError { pattern, message } => fail .RegexError { pattern, message },
+                ParseError.LexError { pos: _, message } => fail .RegexError { pattern: m.value.clone(), message },
+                ParseError.SyntaxError { pos: _, message } => fail .RegexError { pattern: m.value.clone(), message },
+                ParseError.SemanticError { message } => fail .RegexError { pattern: m.value.clone(), message },
+                ParseError.DurationError { message } => fail .RegexError { pattern: m.value.clone(), message },
+                ParseError.NumberError { message } => fail .RegexError { pattern: m.value.clone(), message },
+                ParseError.DepthLimitExceeded { max_depth: _ } => fail .RegexError { pattern: m.value.clone(), message: "regex error" },
+            }
+            !re.matches(val)
+        },
+    }
+}
+
+priv fn series_matches_selector(
+    labels: [LabelPair],
+    metric_name: Option<str>,
+    ms: Matchers,
+) -> bool fails { EvalError } {
+    if metric_name is .Some(mn) {
+        if label_get(labels, METRIC_NAME_LABEL) != mn {
+            return false
+        }
+    }
+    if ms.or_matchers.is_empty() {
+        for m in ms.matchers {
+            let v: str = label_get(labels, m.name)
+            if !eval_matcher_on_value(m, v)? { return false }
+        }
+        return true
+    }
+    for group in ms.or_matchers {
+        let group_ok: bool = for m in group {
+            let v: str = label_get(labels, m.name)
+            if !eval_matcher_on_value(m, v)? {
+                break false
+            }
+        } else {
+            true
+        }
+        if group_ok { return true }
+    }
+    false
+}
+
+priv fn eval_vector_selector(
+    vs: VectorSelector,
+    store: InMemoryStore,
+    eval_ts_ms: i64,
+) -> EvalValue fails { EvalError } {
+    let target_ts: i64 = resolve_eval_ts(eval_ts_ms, vs.at, vs.offset)
+    let min_ts: i64 = target_ts - store.lookback_delta_ms
+    let out: Vec<InstantSample> = []
+
+    for s in store.series {
+        if !series_matches_selector(s.labels.view_of(), vs.name, vs.matchers)? {
+            continue
+        }
+        let best: Option<Sample> = .None
+        for pt in s.samples {
+            if pt.ts_ms > min_ts && pt.ts_ms <= target_ts {
+                best = .Some(pt)
+            }
+        }
+        if best is .Some(pt) {
+            out.push(InstantSample {
+                labels: s.labels.clone(),
+                ts_ms: eval_ts_ms,
+                value: pt.value,
+            })
+        }
+    }
+    .Vector(move out)
+}
+
+priv fn eval_matrix_selector(
+    ms: MatrixSelector,
+    store: InMemoryStore,
+    eval_ts_ms: i64,
+) -> EvalValue fails { EvalError } {
+    let target_ts: i64 = resolve_eval_ts(eval_ts_ms, ms.vs.at, ms.vs.offset)
+    let min_ts: i64 = target_ts - ms.range_ms
+    let out: Vec<RangeSeries> = []
+
+    for s in store.series {
+        if !series_matches_selector(s.labels.view_of(), ms.vs.name, ms.vs.matchers)? {
+            continue
+        }
+        let pts: Vec<Sample> = []
+        for pt in s.samples {
+            if pt.ts_ms >= min_ts && pt.ts_ms <= target_ts {
+                pts.push(pt)
+            }
+        }
+        if !pts.is_empty() {
+            out.push(RangeSeries { labels: s.labels.clone(), samples: move pts })
+        }
+    }
+    .Matrix(move out)
+}
+
+priv fn eval_subquery(
+    sq: SubqueryExpr,
+    store: InMemoryStore,
+    eval_ts_ms: i64,
+) -> EvalValue fails { EvalError } {
+    let end_ts: i64 = resolve_eval_ts(eval_ts_ms, sq.at, sq.offset)
+    let step_ms: i64 = sq.step_ms ?? 60_000i64
+    if step_ms <= 0i64 {
+        fail .InvalidArgument { message: "subquery step must be positive" }
+    }
+    let start_bound: i64 = end_ts - sq.range_ms
+    // Align first evaluation step to a multiple of `step_ms` >= `start_bound`
+    let rem: i64 = std.i64.rem_floor(start_bound, step_ms)
+    let ts: i64 = if rem == 0i64 { start_bound } else { start_bound + (step_ms - rem) }
+
+    let series_map: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(deterministic_sip_key())
+    let out: Vec<RangeSeries> = []
+
+    while ts <= end_ts {
+        let val: EvalValue = eval_instant(sq.expr.view(), store, ts)?
+        match val {
+            .Vector(vec) => {
+                for item in move vec {
+                    let key: str = labels_key(item.labels.view_of())
+                    match series_map.get_cloned_str(key) {
+                        .Some(idx) => {
+                            out[idx].samples.push(Sample { ts_ms: ts, value: item.value })
+                        },
+                        .None => {
+                            let idx: u64 = out.len()
+                            series_map.insert(move key, idx)
+                            let pts: Vec<Sample> = [Sample { ts_ms: ts, value: item.value }]
+                            out.push(RangeSeries { labels: move item.labels, samples: move pts })
+                        },
+                    }
+                }
+            },
+            _ => fail .TypeMismatch { message: "subquery inner expression must evaluate to vector" },
+        }
+        ts += step_ms
+    }
+
+    .Matrix(move out)
+}
+
+// ============================================================================
+// Unary & Binary Operations
+// ============================================================================
+
+priv fn eval_unary(
+    u: UnaryExpr,
+    store: InMemoryStore,
+    eval_ts_ms: i64,
+) -> EvalValue fails { EvalError } {
+    let val: EvalValue = eval_instant(u.expr.view(), store, eval_ts_ms)?
+    match val {
+        .Scalar(v) => match u.op {
+            .Neg => .Scalar(-v),
+            .Pos => .Scalar(v),
+        },
+        .Vector(vec) => {
+            let out: Vec<InstantSample> = Vec.with_capacity<InstantSample>(vec.len())
+            for item in move vec {
+                let next_val: f64 = match u.op {
+                    .Neg => -item.value,
+                    .Pos => item.value,
+                }
+                let next_labels: Vec<LabelPair> = match u.op {
+                    .Neg => labels_drop_name(item.labels.view_of()),
+                    .Pos => move item.labels,
+                }
+                out.push(InstantSample { labels: move next_labels, ts_ms: item.ts_ms, value: next_val })
+            }
+            .Vector(move out)
+        },
+        _ => fail .TypeMismatch { message: "unary operator requires scalar or vector" },
+    }
+}
+
+priv fn apply_arith(op: BinOp, a: f64, b: f64) -> f64 {
+    match op {
+        .Add => a + b,
+        .Sub => a - b,
+        .Mul => a * b,
+        .Div => a / b,
+        .Mod => {
+            if b == 0.0 || std.f64.is_nan(a) || std.f64.is_nan(b) || std.f64.is_infinite(a) {
+                std.f64.NAN
+            } else {
+                a - std.f64.trunc(a / b) * b
+            }
+        },
+        .Pow => std.f64.pow(a, b),
+        .Atan2 => std.f64.atan2(a, b),
+        _ => std.f64.NAN,
+    }
+}
+
+priv fn apply_cmp(op: BinOp, a: f64, b: f64) -> bool {
+    match op {
+        .Eql => a == b,
+        .Neq => a != b,
+        .Lte => a <= b,
+        .Lss => a < b,
+        .Gte => a >= b,
+        .Gtr => a > b,
+        _ => false,
+    }
+}
+
+priv fn match_signature(
+    labels: [LabelPair],
+    matching: Option<VectorMatchGrouping>,
+    is_set_op: bool,
+) -> str {
+    match matching {
+        .Some(.On(ls)) => labels_key(labels_project_by(labels, ls.view_of()).view_of()),
+        .Some(.Ignoring(ls)) => labels_key(labels_project_without(labels, ls.view_of(), !is_set_op).view_of()),
+        .None => {
+            if is_set_op {
+                labels_key(labels)
+            } else {
+                labels_key(labels_drop_name(labels).view_of())
+            }
+        },
+    }
+}
+
+priv fn should_drop_metric_name(op: BinOp, return_bool: bool) -> bool {
+    if op.is_set_op() { return false }
+    if op.is_comparison() { return return_bool }
+    true
+}
+
+priv fn eval_binary(
+    b: BinaryExpr,
+    store: InMemoryStore,
+    eval_ts_ms: i64,
+) -> EvalValue fails { EvalError } {
+    let lhs_val: EvalValue = eval_instant(b.lhs.view(), store, eval_ts_ms)?
+    let rhs_val: EvalValue = eval_instant(b.rhs.view(), store, eval_ts_ms)?
+    let return_bool: bool = match b.modifier {
+        .Some(m) => m.return_bool,
+        .None => false,
+    }
+
+    match (move lhs_val, move rhs_val) {
+        (.Scalar(a), .Scalar(c)) => {
+            if b.op.is_comparison() {
+                .Scalar(if apply_cmp(b.op, a, c) { 1.0 } else { 0.0 })
+            } else {
+                .Scalar(apply_arith(b.op, a, c))
+            }
+        },
+        (.Vector(vec), .Scalar(s)) => {
+            let drop_name: bool = should_drop_metric_name(b.op, return_bool)
+            let out: Vec<InstantSample> = []
+            for item in move vec {
+                let res_labels: Vec<LabelPair> = if drop_name {
+                    labels_drop_name(item.labels.view_of())
+                } else {
+                    move item.labels
+                }
+                if b.op.is_comparison() {
+                    let ok: bool = apply_cmp(b.op, item.value, s)
+                    if return_bool {
+                        out.push(InstantSample {
+                            labels: move res_labels,
+                            ts_ms: item.ts_ms,
+                            value: if ok { 1.0 } else { 0.0 },
+                        })
+                    } else if ok {
+                        out.push(InstantSample {
+                            labels: move res_labels,
+                            ts_ms: item.ts_ms,
+                            value: item.value,
+                        })
+                    }
+                } else {
+                    out.push(InstantSample {
+                        labels: move res_labels,
+                        ts_ms: item.ts_ms,
+                        value: apply_arith(b.op, item.value, s),
+                    })
+                }
+            }
+            .Vector(move out)
+        },
+        (.Scalar(s), .Vector(vec)) => {
+            let drop_name: bool = should_drop_metric_name(b.op, return_bool)
+            let out: Vec<InstantSample> = []
+            for item in move vec {
+                let res_labels: Vec<LabelPair> = if drop_name {
+                    labels_drop_name(item.labels.view_of())
+                } else {
+                    move item.labels
+                }
+                if b.op.is_comparison() {
+                    let ok: bool = apply_cmp(b.op, s, item.value)
+                    if return_bool {
+                        out.push(InstantSample {
+                            labels: move res_labels,
+                            ts_ms: item.ts_ms,
+                            value: if ok { 1.0 } else { 0.0 },
+                        })
+                    } else if ok {
+                        out.push(InstantSample {
+                            labels: move res_labels,
+                            ts_ms: item.ts_ms,
+                            value: item.value,
+                        })
+                    }
+                } else {
+                    out.push(InstantSample {
+                        labels: move res_labels,
+                        ts_ms: item.ts_ms,
+                        value: apply_arith(b.op, s, item.value),
+                    })
+                }
+            }
+            .Vector(move out)
+        },
+        (.Vector(lhs_vec), .Vector(rhs_vec)) => {
+            eval_vector_binop(b.op, b.modifier, move lhs_vec, move rhs_vec)?
+        },
+        _ => fail .TypeMismatch { message: "binary operator requires scalar or vector operands" },
+    }
+}
+
+priv fn eval_vector_binop(
+    op: BinOp,
+    modifier: Option<BinModifier>,
+    move lhs_vec: Vec<InstantSample>,
+    move rhs_vec: Vec<InstantSample>,
+) -> EvalValue fails { EvalError } {
+    let return_bool: bool = false
+    let matching: Option<VectorMatchGrouping> = .None
+    let card: VectorMatchCardinality = if op.is_set_op() { .ManyToMany } else { .OneToOne }
+    let fill_lhs: Option<f64> = .None
+    let fill_rhs: Option<f64> = .None
+
+    if modifier is .Some(m) {
+        return_bool = m.return_bool
+        matching = m.matching.clone()
+        card = m.card.clone()
+        if m.fill_values is .Some(fv) {
+            fill_lhs = fv.lhs
+            fill_rhs = fv.rhs
+        }
+    }
+
+    // Set operators: `and`, `or`, `unless`
+    if op.is_set_op() {
+        let rhs_keys: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(deterministic_sip_key())
+        for r in rhs_vec {
+            let k: str = match_signature(r.labels.view_of(), matching, true)
+            rhs_keys.insert(move k, true)
+        }
+        let lhs_keys: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(deterministic_sip_key())
+        let out: Vec<InstantSample> = []
+
+        if op == .And {
+            for l in move lhs_vec {
+                let k: str = match_signature(l.labels.view_of(), matching, true)
+                if rhs_keys.contains_str(k) {
+                    out.push(move l)
+                }
+            }
+            return .Vector(move out)
+        }
+        if op == .Unless {
+            for l in move lhs_vec {
+                let k: str = match_signature(l.labels.view_of(), matching, true)
+                if !rhs_keys.contains_str(k) {
+                    out.push(move l)
+                }
+            }
+            return .Vector(move out)
+        }
+        // `or`
+        for l in move lhs_vec {
+            let k: str = match_signature(l.labels.view_of(), matching, true)
+            lhs_keys.insert(move k, true)
+            out.push(move l)
+        }
+        for r in move rhs_vec {
+            let k: str = match_signature(r.labels.view_of(), matching, true)
+            if !lhs_keys.contains_str(k) {
+                out.push(move r)
+            }
+        }
+        return .Vector(move out)
+    }
+
+    let drop_name: bool = should_drop_metric_name(op, return_bool)
+    let out: Vec<InstantSample> = []
+
+    match card {
+        .OneToMany(include_labels) => {
+            // `group_right`: LHS is the "one" side, RHS is the "many" side
+            let lhs_map: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(deterministic_sip_key())
+            let lhs_matched: Vec<bool> = Vec.filled<bool>(lhs_vec.len(), false)
+            for i in 0u64..lhs_vec.len() {
+                let k: str = match_signature(lhs_vec[i].labels.view_of(), matching, false)
+                if lhs_map.contains_str(k) {
+                    fail .DuplicateSeries { message: "found duplicate series for the match group on the left hand-side" }
+                }
+                lhs_map.insert(move k, i)
+            }
+            for r in rhs_vec {
+                let k: str = match_signature(r.labels.view_of(), matching, false)
+                match lhs_map.get_cloned_str(k) {
+                    .Some(li) => {
+                        lhs_matched[li] = true
+                        let res_labels: Vec<LabelPair> = if drop_name {
+                            labels_drop_name(r.labels.view_of())
+                        } else {
+                            r.labels.clone()
+                        }
+                        for inc in include_labels {
+                            let lv: str = label_get(lhs_vec[li].labels.view_of(), inc)
+                            if !lv.is_empty() { labels_set(mut res_labels, inc, lv) }
+                        }
+                        emit_bin_sample(mut out, op, return_bool, lhs_vec[li].value, r.value, move res_labels, r.ts_ms)
+                    },
+                    .None => {
+                        if fill_lhs is .Some(fl) {
+                            let res_labels: Vec<LabelPair> = if drop_name {
+                                labels_drop_name(r.labels.view_of())
+                            } else {
+                                r.labels.clone()
+                            }
+                            emit_bin_sample(mut out, op, return_bool, fl, r.value, move res_labels, r.ts_ms)
+                        }
+                    },
+                }
+            }
+            if fill_rhs is .Some(fr) {
+                for i in 0u64..lhs_vec.len() {
+                    if !lhs_matched[i] {
+                        let res_labels: Vec<LabelPair> = if drop_name {
+                            labels_drop_name(lhs_vec[i].labels.view_of())
+                        } else {
+                            lhs_vec[i].labels.clone()
+                        }
+                        emit_bin_sample(mut out, op, return_bool, lhs_vec[i].value, fr, move res_labels, lhs_vec[i].ts_ms)
+                    }
+                }
+            }
+            .Vector(move out)
+        },
+        .ManyToOne(include_labels) => {
+            // `group_left`: RHS is the "one" side, LHS is the "many" side
+            let rhs_map: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(deterministic_sip_key())
+            let rhs_matched: Vec<bool> = Vec.filled<bool>(rhs_vec.len(), false)
+            for j in 0u64..rhs_vec.len() {
+                let k: str = match_signature(rhs_vec[j].labels.view_of(), matching, false)
+                if rhs_map.contains_str(k) {
+                    fail .DuplicateSeries { message: "found duplicate series for the match group on the right hand-side" }
+                }
+                rhs_map.insert(move k, j)
+            }
+            for l in lhs_vec {
+                let k: str = match_signature(l.labels.view_of(), matching, false)
+                match rhs_map.get_cloned_str(k) {
+                    .Some(rj) => {
+                        rhs_matched[rj] = true
+                        let res_labels: Vec<LabelPair> = if drop_name {
+                            labels_drop_name(l.labels.view_of())
+                        } else {
+                            l.labels.clone()
+                        }
+                        for inc in include_labels {
+                            let rv: str = label_get(rhs_vec[rj].labels.view_of(), inc)
+                            if !rv.is_empty() { labels_set(mut res_labels, inc, rv) }
+                        }
+                        emit_bin_sample(mut out, op, return_bool, l.value, rhs_vec[rj].value, move res_labels, l.ts_ms)
+                    },
+                    .None => {
+                        if fill_rhs is .Some(fr) {
+                            let res_labels: Vec<LabelPair> = if drop_name {
+                                labels_drop_name(l.labels.view_of())
+                            } else {
+                                l.labels.clone()
+                            }
+                            emit_bin_sample(mut out, op, return_bool, l.value, fr, move res_labels, l.ts_ms)
+                        }
+                    },
+                }
+            }
+            if fill_lhs is .Some(fl) {
+                for j in 0u64..rhs_vec.len() {
+                    if !rhs_matched[j] {
+                        let res_labels: Vec<LabelPair> = if drop_name {
+                            labels_drop_name(rhs_vec[j].labels.view_of())
+                        } else {
+                            rhs_vec[j].labels.clone()
+                        }
+                        emit_bin_sample(mut out, op, return_bool, fl, rhs_vec[j].value, move res_labels, rhs_vec[j].ts_ms)
+                    }
+                }
+            }
+            .Vector(move out)
+        },
+        _ => {
+            // `OneToOne`
+            let rhs_map: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(deterministic_sip_key())
+            let rhs_matched: Vec<bool> = Vec.filled<bool>(rhs_vec.len(), false)
+            for j in 0u64..rhs_vec.len() {
+                let k: str = match_signature(rhs_vec[j].labels.view_of(), matching, false)
+                if rhs_map.contains_str(k) {
+                    fail .DuplicateSeries { message: "found duplicate series for the match group on the right hand-side" }
+                }
+                rhs_map.insert(move k, j)
+            }
+            let seen_lhs: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(deterministic_sip_key())
+            for l in lhs_vec {
+                let k: str = match_signature(l.labels.view_of(), matching, false)
+                if seen_lhs.contains_str(k) {
+                    fail .DuplicateSeries { message: "found duplicate series for the match group on the left hand-side" }
+                }
+                seen_lhs.insert(k.clone(), true)
+                match rhs_map.get_cloned_str(k) {
+                    .Some(rj) => {
+                        rhs_matched[rj] = true
+                        let res_labels: Vec<LabelPair> = if drop_name {
+                            labels_drop_name(l.labels.view_of())
+                        } else {
+                            l.labels.clone()
+                        }
+                        emit_bin_sample(mut out, op, return_bool, l.value, rhs_vec[rj].value, move res_labels, l.ts_ms)
+                    },
+                    .None => {
+                        if fill_rhs is .Some(fr) {
+                            let res_labels: Vec<LabelPair> = if drop_name {
+                                labels_drop_name(l.labels.view_of())
+                            } else {
+                                l.labels.clone()
+                            }
+                            emit_bin_sample(mut out, op, return_bool, l.value, fr, move res_labels, l.ts_ms)
+                        }
+                    },
+                }
+            }
+            if fill_lhs is .Some(fl) {
+                for j in 0u64..rhs_vec.len() {
+                    if !rhs_matched[j] {
+                        let res_labels: Vec<LabelPair> = if drop_name {
+                            labels_drop_name(rhs_vec[j].labels.view_of())
+                        } else {
+                            rhs_vec[j].labels.clone()
+                        }
+                        emit_bin_sample(mut out, op, return_bool, fl, rhs_vec[j].value, move res_labels, rhs_vec[j].ts_ms)
+                    }
+                }
+            }
+            .Vector(move out)
+        },
+    }
+}
+
+priv fn emit_bin_sample(
+    mut out: Vec<InstantSample>,
+    op: BinOp,
+    return_bool: bool,
+    lv: f64,
+    rv: f64,
+    move res_labels: Vec<LabelPair>,
+    ts_ms: i64,
+) {
+    if op.is_comparison() {
+        let ok: bool = apply_cmp(op, lv, rv)
+        if return_bool {
+            out.push(InstantSample {
+                labels: move res_labels,
+                ts_ms,
+                value: if ok { 1.0 } else { 0.0 },
+            })
+        } else if ok {
+            out.push(InstantSample { labels: move res_labels, ts_ms, value: lv })
+        }
+    } else {
+        out.push(InstantSample { labels: move res_labels, ts_ms, value: apply_arith(op, lv, rv) })
+    }
+}
+
+// ============================================================================
+// Aggregations (All 14 Prometheus Aggregators)
+// ============================================================================
+
+priv struct AggGroup {
+    priv group_labels: Vec<LabelPair>,
+    priv items: Vec<InstantSample>,
+}
+
+priv fn compute_quantile(q: f64, mut vals: Vec<f64>) -> f64 {
+    if vals.is_empty() || std.f64.is_nan(q) { return std.f64.NAN }
+    if q < 0.0 { return std.f64.NEG_INFINITY }
+    if q > 1.0 { return std.f64.INFINITY }
+    vals.sort()
+    let n: u64 = vals.len()
+    let rank: f64 = q * (n - 1u64).to_f64()
+    let lo_idx: u64 = std.f64.floor(rank).to_u64()
+    let hi_idx: u64 = std.f64.ceil(rank).to_u64()
+    if lo_idx >= n { return vals[n - 1u64] }
+    if hi_idx >= n { return vals[n - 1u64] }
+    let weight: f64 = rank - lo_idx.to_f64()
+    vals[lo_idx] * (1.0 - weight) + vals[hi_idx] * weight
+}
+
+priv fn eval_aggregate(
+    a: AggregateExpr,
+    store: InMemoryStore,
+    eval_ts_ms: i64,
+) -> EvalValue fails { EvalError } {
+    let param_val: Option<EvalValue> = match a.param {
+        .Some(p) => .Some(eval_instant(p.view(), store, eval_ts_ms)?),
+        .None => .None,
+    }
+
+    let vec_val: EvalValue = eval_instant(a.expr.view(), store, eval_ts_ms)?
+    let samples: Vec<InstantSample> = match move vec_val {
+        .Vector(v) => move v,
+        _ => fail .TypeMismatch { message: "aggregation expects vector input" },
+    }
+    if samples.is_empty() {
+        return .Vector([])
+    }
+
+    let group_map: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(deterministic_sip_key())
+    let groups: Vec<AggGroup> = []
+
+    for s in move samples {
+        let glabels: Vec<LabelPair> = match a.modifier {
+            .Some(.By(ls)) => labels_project_by(s.labels.view_of(), ls.view_of()),
+            .Some(.Without(ls)) => labels_project_without(s.labels.view_of(), ls.view_of(), true),
+            .None => [],
+        }
+        let key: str = labels_key(glabels.view_of())
+        match group_map.get_cloned_str(key) {
+            .Some(idx) => {
+                groups[idx].items.push(move s)
+            },
+            .None => {
+                let idx: u64 = groups.len()
+                group_map.insert(move key, idx)
+                let items: Vec<InstantSample> = [move s]
+                groups.push(AggGroup { group_labels: move glabels, items: move items })
+            },
+        }
+    }
+
+    let out: Vec<InstantSample> = []
+    for g in move groups {
+        match a.op {
+            .Sum => {
+                let acc: f64 = 0.0
+                for item in g.items { acc += item.value }
+                out.push(InstantSample { labels: move g.group_labels, ts_ms: eval_ts_ms, value: acc })
+            },
+            .Avg => {
+                let acc: f64 = 0.0
+                let cnt: u64 = g.items.len()
+                for item in g.items { acc += item.value }
+                out.push(InstantSample { labels: move g.group_labels, ts_ms: eval_ts_ms, value: acc / cnt.to_f64() })
+            },
+            .Count => {
+                out.push(InstantSample { labels: move g.group_labels, ts_ms: eval_ts_ms, value: g.items.len().to_f64() })
+            },
+            .Group => {
+                out.push(InstantSample { labels: move g.group_labels, ts_ms: eval_ts_ms, value: 1.0 })
+            },
+            .Min => {
+                let best: f64 = g.items[0u64].value
+                for i in 1u64..g.items.len() {
+                    let v: f64 = g.items[i].value
+                    if std.f64.is_nan(best) || v < best { best = v }
+                }
+                out.push(InstantSample { labels: move g.group_labels, ts_ms: eval_ts_ms, value: best })
+            },
+            .Max => {
+                let best: f64 = g.items[0u64].value
+                for i in 1u64..g.items.len() {
+                    let v: f64 = g.items[i].value
+                    if std.f64.is_nan(best) || v > best { best = v }
+                }
+                out.push(InstantSample { labels: move g.group_labels, ts_ms: eval_ts_ms, value: best })
+            },
+            .Stdvar | .Stddev => {
+                let n: f64 = g.items.len().to_f64()
+                let sum: f64 = 0.0
+                for item in g.items { sum += item.value }
+                let mean: f64 = sum / n
+                let sq: f64 = 0.0
+                for item in g.items {
+                    let d: f64 = item.value - mean
+                    sq += d * d
+                }
+                let variance: f64 = sq / n
+                let res: f64 = if a.op == .Stddev { std.f64.sqrt(variance) } else { variance }
+                out.push(InstantSample { labels: move g.group_labels, ts_ms: eval_ts_ms, value: res })
+            },
+            .Quantile => {
+                let q: f64 = match param_val {
+                    .Some(.Scalar(v)) => v,
+                    _ => fail .TypeMismatch { message: "quantile requires scalar parameter" },
+                }
+                let vals: Vec<f64> = Vec.with_capacity<f64>(g.items.len())
+                for item in g.items { vals.push(item.value) }
+                let qv: f64 = compute_quantile(q, mut vals)
+                out.push(InstantSample { labels: move g.group_labels, ts_ms: eval_ts_ms, value: qv })
+            },
+            .Topk | .Bottomk => {
+                let kf: f64 = match param_val {
+                    .Some(.Scalar(v)) => v,
+                    _ => fail .TypeMismatch { message: "topk/bottomk requires scalar parameter" },
+                }
+                if std.f64.is_nan(kf) || kf < 1.0 { continue }
+                let k: u64 = std.f64.floor(kf).to_u64()
+                let items: Vec<InstantSample> = move g.items
+                if a.op == .Topk {
+                    items.sort_by { (x: InstantSample, y: InstantSample) -> Ordering =>
+                        if std.f64.is_nan(x.value) && std.f64.is_nan(y.value) { .Equal }
+                        else if std.f64.is_nan(x.value) { .Greater }
+                        else if std.f64.is_nan(y.value) { .Less }
+                        else if x.value > y.value { .Less }
+                        else if x.value < y.value { .Greater }
+                        else { .Equal }
+                    }
+                } else {
+                    items.sort_by { (x: InstantSample, y: InstantSample) -> Ordering =>
+                        if std.f64.is_nan(x.value) && std.f64.is_nan(y.value) { .Equal }
+                        else if std.f64.is_nan(x.value) { .Greater }
+                        else if std.f64.is_nan(y.value) { .Less }
+                        else if x.value < y.value { .Less }
+                        else if x.value > y.value { .Greater }
+                        else { .Equal }
+                    }
+                }
+                let take_n: u64 = std.num.min<u64>(k, items.len())
+                for i in 0u64..take_n {
+                    out.push(items[i].clone())
+                }
+            },
+            .CountValues => {
+                let label_name: str = match param_val {
+                    .Some(.String(s)) => s.clone(),
+                    _ => fail .TypeMismatch { message: "count_values requires string label name" },
+                }
+                let counts: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(deterministic_sip_key())
+                let val_order: Vec<str> = []
+                for item in g.items {
+                    let vs: str = format_f64(item.value)
+                    match counts.get_cloned_str(vs) {
+                        .Some(prev) => counts.insert(move vs, prev + 1u64),
+                        .None => {
+                            val_order.push(vs.clone())
+                            counts.insert(move vs, 1u64)
+                        },
+                    }
+                }
+                for vs in move val_order {
+                    let cnt: u64 = counts.get_cloned_str(vs) ?? 0u64
+                    let lbls: Vec<LabelPair> = g.group_labels.clone()
+                    labels_set(mut lbls, label_name, vs)
+                    out.push(InstantSample { labels: move lbls, ts_ms: eval_ts_ms, value: cnt.to_f64() })
+                }
+            },
+            .Limitk => {
+                let kf: f64 = match param_val {
+                    .Some(.Scalar(v)) => v,
+                    _ => fail .TypeMismatch { message: "limitk requires scalar parameter" },
+                }
+                if std.f64.is_nan(kf) || kf < 1.0 { continue }
+                let k: u64 = std.f64.floor(kf).to_u64()
+                let take_n: u64 = std.num.min<u64>(k, g.items.len())
+                for i in 0u64..take_n {
+                    out.push(g.items[i].clone())
+                }
+            },
+            .LimitRatio => {
+                let rf: f64 = match param_val {
+                    .Some(.Scalar(v)) => v,
+                    _ => fail .TypeMismatch { message: "limit_ratio requires scalar parameter" },
+                }
+                if std.f64.is_nan(rf) || rf < -1.0 || rf > 1.0 {
+                    fail .InvalidArgument { message: "limit_ratio parameter must be in [-1, 1]" }
+                }
+                let ratio: f64 = std.f64.abs(rf)
+                let take_n: u64 = std.f64.round(ratio * g.items.len().to_f64()).to_u64()
+                let capped: u64 = std.num.min<u64>(take_n, g.items.len())
+                for i in 0u64..capped {
+                    out.push(g.items[i].clone())
+                }
+            },
+        }
+    }
+
+    .Vector(move out)
+}
+
+// ============================================================================
+// Built-in Functions Evaluator
+// ============================================================================
+
+/// Extract matrix range duration in milliseconds if expression is a `MatrixSelector` or `Subquery`.
+priv fn expr_range_ms(e: Expr) -> i64 {
+    match e {
+        .MatrixSelector(ms) => ms.range_ms,
+        .Subquery(sq) => sq.range_ms,
+        .Paren(inner) => expr_range_ms(inner.view()),
+        _ => 0i64,
+    }
+}
+
+priv fn expr_target_ts(e: Expr, base_ts: i64) -> i64 {
+    match e {
+        .MatrixSelector(ms) => resolve_eval_ts(base_ts, ms.vs.at, ms.vs.offset),
+        .Subquery(sq) => resolve_eval_ts(base_ts, sq.at, sq.offset),
+        .Paren(inner) => expr_target_ts(inner.view(), base_ts),
+        _ => base_ts,
+    }
+}
+
+/// Prometheus extrapolated rate/increase/delta calculation with counter reset handling.
+priv fn extrapolated_rate(
+    samples: [Sample],
+    range_ms: i64,
+    eval_ts_ms: i64,
+    is_counter: bool,
+    is_rate: bool,
+) -> Option<f64> {
+    let n: u64 = samples.len()
+    if n < 2u64 { return .None }
+    let first: Sample = samples[0u64]
+    let last: Sample = samples[n - 1u64]
+
+    let counter_correction: f64 = 0.0
+    if is_counter {
+        for i in 1u64..n {
+            if samples[i].value < samples[i - 1u64].value {
+                counter_correction += samples[i - 1u64].value
+            }
+        }
+    }
+    let result_value: f64 = (last.value - first.value) + counter_correction
+
+    let sampled_interval: f64 = (last.ts_ms - first.ts_ms).to_f64() / 1000.0
+    if sampled_interval <= 0.0 { return .None }
+
+    if range_ms <= 0i64 {
+        return .Some(if is_rate { result_value / sampled_interval } else { result_value })
+    }
+
+    let range_secs: f64 = range_ms.to_f64() / 1000.0
+    let range_start_ms: i64 = eval_ts_ms - range_ms
+    let duration_to_start: f64 = (first.ts_ms - range_start_ms).to_f64() / 1000.0
+    let duration_to_end: f64 = (eval_ts_ms - last.ts_ms).to_f64() / 1000.0
+    let avg_between: f64 = sampled_interval / (n - 1u64).to_f64()
+
+    let adj_start: f64 = duration_to_start
+    if is_counter && result_value > 0.0 && first.value >= 0.0 {
+        let duration_to_zero: f64 = sampled_interval * (first.value / result_value)
+        if duration_to_zero < adj_start { adj_start = duration_to_zero }
+    }
+
+    let ext_threshold: f64 = avg_between * 1.1
+    let ext_start: f64 = if adj_start < ext_threshold { adj_start } else { avg_between / 2.0 }
+    let ext_end: f64 = if duration_to_end < ext_threshold { duration_to_end } else { avg_between / 2.0 }
+    let ext_interval: f64 = sampled_interval + ext_start + ext_end
+    let extrapolated: f64 = result_value * (ext_interval / sampled_interval)
+
+    if is_rate {
+        .Some(extrapolated / range_secs)
+    } else {
+        .Some(extrapolated)
+    }
+}
+
+priv fn linear_regression(samples: [Sample], intercept_ts_ms: i64) -> Option<(f64, f64)> {
+    let n: u64 = samples.len()
+    if n < 2u64 { return .None }
+    let nf: f64 = n.to_f64()
+    let sum_x: f64 = 0.0
+    let sum_y: f64 = 0.0
+    let sum_xy: f64 = 0.0
+    let sum_x2: f64 = 0.0
+    for pt in samples {
+        let x: f64 = (pt.ts_ms - intercept_ts_ms).to_f64() / 1000.0
+        let y: f64 = pt.value
+        sum_x += x
+        sum_y += y
+        sum_xy += x * y
+        sum_x2 += x * x
+    }
+    let cov_xy: f64 = sum_xy - (sum_x * sum_y) / nf
+    let var_x: f64 = sum_x2 - (sum_x * sum_x) / nf
+    if var_x == 0.0 { return .None }
+    let slope: f64 = cov_xy / var_x
+    let intercept: f64 = (sum_y - slope * sum_x) / nf
+    .Some((slope, intercept))
+}
+
+priv fn eval_vector_math(
+    name: str,
+    move vec: Vec<InstantSample>,
+) -> EvalValue fails { EvalError } {
+    let out: Vec<InstantSample> = Vec.with_capacity<InstantSample>(vec.len())
+    for item in move vec {
+        let x: f64 = item.value
+        let y: f64 = match name {
+            "abs" => std.f64.abs(x),
+            "ceil" => std.f64.ceil(x),
+            "floor" => std.f64.floor(x),
+            "sqrt" => std.f64.sqrt(x),
+            "exp" => std.f64.exp(x),
+            "ln" => std.f64.ln(x),
+            "log2" => std.f64.log2(x),
+            "log10" => std.f64.log10(x),
+            "sin" => std.f64.sin(x),
+            "cos" => std.f64.cos(x),
+            "tan" => std.f64.tan(x),
+            "asin" => std.f64.asin(x),
+            "acos" => std.f64.acos(x),
+            "atan" => std.f64.atan(x),
+            "sinh" => std.f64.sinh(x),
+            "cosh" => std.f64.cosh(x),
+            "tanh" => std.f64.tanh(x),
+            "deg" => x * (180.0 / std.f64.PI),
+            "rad" => x * (std.f64.PI / 180.0),
+            "sgn" => {
+                if std.f64.is_nan(x) { std.f64.NAN }
+                else if x > 0.0 { 1.0 }
+                else if x < 0.0 { -1.0 }
+                else { 0.0 }
+            },
+            _ => fail .Unsupported { message: "unsupported math function '$name'" },
+        }
+        out.push(InstantSample {
+            labels: labels_drop_name(item.labels.view_of()),
+            ts_ms: item.ts_ms,
+            value: y,
+        })
+    }
+    .Vector(move out)
+}
+
+priv fn eval_over_time(
+    name: str,
+    move mat: Vec<RangeSeries>,
+    range_ms: i64,
+    target_ts_ms: i64,
+    eval_ts_ms: i64,
+    extra_scalar: Option<f64>,
+) -> EvalValue fails { EvalError } {
+    if name == "absent_over_time" {
+        if !mat.is_empty() { return .Vector([]) }
+        return .Vector([InstantSample { labels: [], ts_ms: eval_ts_ms, value: 1.0 }])
+    }
+
+    let out: Vec<InstantSample> = []
+    for rs in move mat {
+        if rs.samples.is_empty() { continue }
+        let res_opt: Option<f64> = match name {
+            "rate" => extrapolated_rate(rs.samples.view_of(), range_ms, target_ts_ms, true, true),
+            "increase" => extrapolated_rate(rs.samples.view_of(), range_ms, target_ts_ms, true, false),
+            "delta" => extrapolated_rate(rs.samples.view_of(), range_ms, target_ts_ms, false, false),
+            "irate" => {
+                let n: u64 = rs.samples.len()
+                if n < 2u64 { .None } else {
+                    let prev: Sample = rs.samples[n - 2u64]
+                    let last: Sample = rs.samples[n - 1u64]
+                    let dt: f64 = (last.ts_ms - prev.ts_ms).to_f64() / 1000.0
+                    if dt <= 0.0 { .None } else {
+                        let dv: f64 = if last.value < prev.value { last.value } else { last.value - prev.value }
+                        .Some(dv / dt)
+                    }
+                }
+            },
+            "idelta" => {
+                let n: u64 = rs.samples.len()
+                if n < 2u64 { .None } else {
+                    .Some(rs.samples[n - 1u64].value - rs.samples[n - 2u64].value)
+                }
+            },
+            "deriv" => {
+                match linear_regression(rs.samples.view_of(), rs.samples[0u64].ts_ms) {
+                    .Some(lr) => .Some(lr.0),
+                    .None => .None,
+                }
+            },
+            "predict_linear" => {
+                let t_ahead: f64 = extra_scalar ?? 0.0
+                match linear_regression(rs.samples.view_of(), eval_ts_ms) {
+                    .Some(lr) => .Some(lr.0 * t_ahead + lr.1),
+                    .None => .None,
+                }
+            },
+            "changes" => {
+                let cnt: u64 = 0u64
+                for i in 1u64..rs.samples.len() {
+                    let a: f64 = rs.samples[i - 1u64].value
+                    let b: f64 = rs.samples[i].value
+                    let same: bool = a == b || (std.f64.is_nan(a) && std.f64.is_nan(b))
+                    if !same { cnt += 1u64 }
+                }
+                .Some(cnt.to_f64())
+            },
+            "resets" => {
+                let cnt: u64 = 0u64
+                for i in 1u64..rs.samples.len() {
+                    if rs.samples[i].value < rs.samples[i - 1u64].value { cnt += 1u64 }
+                }
+                .Some(cnt.to_f64())
+            },
+            "avg_over_time" => {
+                let sum: f64 = 0.0
+                for pt in rs.samples { sum += pt.value }
+                .Some(sum / rs.samples.len().to_f64())
+            },
+            "sum_over_time" => {
+                let sum: f64 = 0.0
+                for pt in rs.samples { sum += pt.value }
+                .Some(sum)
+            },
+            "min_over_time" => {
+                let best: f64 = rs.samples[0u64].value
+                for i in 1u64..rs.samples.len() {
+                    if std.f64.is_nan(best) || rs.samples[i].value < best { best = rs.samples[i].value }
+                }
+                .Some(best)
+            },
+            "max_over_time" => {
+                let best: f64 = rs.samples[0u64].value
+                for i in 1u64..rs.samples.len() {
+                    if std.f64.is_nan(best) || rs.samples[i].value > best { best = rs.samples[i].value }
+                }
+                .Some(best)
+            },
+            "count_over_time" => .Some(rs.samples.len().to_f64()),
+            "last_over_time" => .Some(rs.samples[rs.samples.len() - 1u64].value),
+            "first_over_time" => .Some(rs.samples[0u64].value),
+            "present_over_time" => .Some(1.0),
+            "quantile_over_time" => {
+                let q: f64 = extra_scalar ?? std.f64.NAN
+                let vals: Vec<f64> = Vec.with_capacity<f64>(rs.samples.len())
+                for pt in rs.samples { vals.push(pt.value) }
+                .Some(compute_quantile(q, mut vals))
+            },
+            "stddev_over_time" | "stdvar_over_time" => {
+                let nf: f64 = rs.samples.len().to_f64()
+                let sum: f64 = 0.0
+                for pt in rs.samples { sum += pt.value }
+                let mean: f64 = sum / nf
+                let sq: f64 = 0.0
+                for pt in rs.samples {
+                    let d: f64 = pt.value - mean
+                    sq += d * d
+                }
+                let variance: f64 = sq / nf
+                .Some(if name == "stddev_over_time" { std.f64.sqrt(variance) } else { variance })
+            },
+            _ => fail .Unsupported { message: "unsupported range function '$name'" },
+        }
+        if res_opt is .Some(v) {
+            out.push(InstantSample {
+                labels: labels_drop_name(rs.labels.view_of()),
+                ts_ms: eval_ts_ms,
+                value: v,
+            })
+        }
+    }
+    .Vector(move out)
+}
+
+@derive(Copy)
+priv struct HistBucket {
+    priv upper_bound: f64,
+    priv count: f64,
+}
+
+priv fn eval_histogram_quantile(
+    q: f64,
+    move vec: Vec<InstantSample>,
+    eval_ts_ms: i64,
+) -> EvalValue {
+    let group_map: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(deterministic_sip_key())
+    let group_labels: Vec<Vec<LabelPair>> = []
+    let group_buckets: Vec<Vec<HistBucket>> = []
+
+    for item in move vec {
+        let le_s: str = label_get(item.labels.view_of(), "le")
+        if le_s.is_empty() { continue }
+        let le_res: Result<f64, ParseError> = try parse_number(le_s)
+        let .Ok(upper) = le_res else { continue }
+        let glabels: Vec<LabelPair> = labels_project_without(item.labels.view_of(), ["le"], true)
+        let key: str = labels_key(glabels.view_of())
+        match group_map.get_cloned_str(key) {
+            .Some(idx) => {
+                group_buckets[idx].push(HistBucket { upper_bound: upper, count: item.value })
+            },
+            .None => {
+                let idx: u64 = group_labels.len()
+                group_map.insert(move key, idx)
+                group_labels.push(move glabels)
+                group_buckets.push([HistBucket { upper_bound: upper, count: item.value }])
+            },
+        }
+    }
+
+    let out: Vec<InstantSample> = []
+    for gi in 0u64..group_labels.len() {
+        let buckets: Vec<HistBucket> = group_buckets[gi].clone()
+        let val: f64 = compute_hist_quantile(q, mut buckets)
+        out.push(InstantSample {
+            labels: group_labels[gi].clone(),
+            ts_ms: eval_ts_ms,
+            value: val,
+        })
+    }
+    .Vector(move out)
+}
+
+priv fn compute_hist_quantile(q: f64, mut buckets: Vec<HistBucket>) -> f64 {
+    if std.f64.is_nan(q) { return std.f64.NAN }
+    if q < 0.0 { return std.f64.NEG_INFINITY }
+    if q > 1.0 { return std.f64.INFINITY }
+    if buckets.len() < 2u64 { return std.f64.NAN }
+
+    buckets.sort_by { (a: HistBucket, b: HistBucket) -> Ordering =>
+        if a.upper_bound < b.upper_bound { .Less }
+        else if a.upper_bound > b.upper_bound { .Greater }
+        else { .Equal }
+    }
+
+    let last: HistBucket = buckets[buckets.len() - 1u64]
+    if last.upper_bound != std.f64.INFINITY { return std.f64.NAN }
+    let total: f64 = last.count
+    if total <= 0.0 { return std.f64.NAN }
+
+    let rank: f64 = q * total
+    let idx: u64 = 0u64
+    while idx < buckets.len() - 1u64 && buckets[idx].count < rank {
+        idx += 1u64
+    }
+    if idx == buckets.len() - 1u64 {
+        return buckets[buckets.len() - 2u64].upper_bound
+    }
+    let bucket_start: f64 = if idx == 0u64 { 0.0 } else { buckets[idx - 1u64].upper_bound }
+    let count_before: f64 = if idx == 0u64 { 0.0 } else { buckets[idx - 1u64].count }
+    let bucket_end: f64 = buckets[idx].upper_bound
+    let bucket_count: f64 = buckets[idx].count - count_before
+    if bucket_count <= 0.0 { return bucket_start }
+    bucket_start + (bucket_end - bucket_start) * ((rank - count_before) / bucket_count)
+}
+
+priv fn eval_call(
+    c: Call,
+    store: InMemoryStore,
+    eval_ts_ms: i64,
+) -> EvalValue fails { EvalError } {
+    let name: str = c.func_name.clone()
+
+    // Zero-argument scalar functions
+    if name == "pi" { return .Scalar(std.f64.PI) }
+    if name == "time" || name == "start" || name == "end" {
+        return .Scalar(eval_ts_ms.to_f64() / 1000.0)
+    }
+
+    // Scalar-returning functions
+    if name == "min_of" || name == "max_of" {
+        let a: EvalValue = eval_instant(c.args[0u64], store, eval_ts_ms)?
+        let b: EvalValue = eval_instant(c.args[1u64], store, eval_ts_ms)?
+        match (a, b) {
+            (.Scalar(x), .Scalar(y)) => {
+                return .Scalar(if name == "min_of" { std.f64.min(x, y) } else { std.f64.max(x, y) })
+            },
+            _ => fail .TypeMismatch { message: "$name requires scalar arguments" },
+        }
+    }
+
+    if name == "vector" {
+        let arg: EvalValue = eval_instant(c.args[0u64], store, eval_ts_ms)?
+        match arg {
+            .Scalar(v) => return .Vector([InstantSample { labels: [], ts_ms: eval_ts_ms, value: v }]),
+            _ => fail .TypeMismatch { message: "vector() requires scalar argument" },
+        }
+    }
+
+    if name == "scalar" {
+        let arg: EvalValue = eval_instant(c.args[0u64], store, eval_ts_ms)?
+        match arg {
+            .Vector(vec) => {
+                if vec.len() == 1u64 { return .Scalar(vec[0u64].value) }
+                return .Scalar(std.f64.NAN)
+            },
+            _ => fail .TypeMismatch { message: "scalar() requires vector argument" },
+        }
+    }
+
+    if name == "absent" {
+        let arg: EvalValue = eval_instant(c.args[0u64], store, eval_ts_ms)?
+        match arg {
+            .Vector(vec) => {
+                if !vec.is_empty() { return .Vector([]) }
+                // Propagate equality matchers from a direct vector selector per Prometheus semantics
+                let out_labels: Vec<LabelPair> = []
+                if c.args[0u64] is .VectorSelector(vs) {
+                    if vs.matchers.or_matchers.is_empty() {
+                        for m in vs.matchers.matchers {
+                            if m.op == .Equal && m.name != METRIC_NAME_LABEL {
+                                labels_set(mut out_labels, m.name, m.value)
+                            }
+                        }
+                    }
+                }
+                return .Vector([InstantSample { labels: move out_labels, ts_ms: eval_ts_ms, value: 1.0 }])
+            },
+            _ => fail .TypeMismatch { message: "absent() requires vector argument" },
+        }
+    }
+
+    if name == "timestamp" {
+        let arg: EvalValue = eval_instant(c.args[0u64], store, eval_ts_ms)?
+        match move arg {
+            .Vector(vec) => {
+                let out: Vec<InstantSample> = Vec.with_capacity<InstantSample>(vec.len())
+                for item in move vec {
+                    out.push(InstantSample {
+                        labels: labels_drop_name(item.labels.view_of()),
+                        ts_ms: eval_ts_ms,
+                        value: item.ts_ms.to_f64() / 1000.0,
+                    })
+                }
+                return .Vector(move out)
+            },
+            _ => fail .TypeMismatch { message: "timestamp() requires vector argument" },
+        }
+    }
+
+    // Simple 1-arg math functions
+    if name == "abs" || name == "ceil" || name == "floor" || name == "sqrt"
+        || name == "exp" || name == "ln" || name == "log2" || name == "log10"
+        || name == "sin" || name == "cos" || name == "tan"
+        || name == "asin" || name == "acos" || name == "atan"
+        || name == "sinh" || name == "cosh" || name == "tanh"
+        || name == "deg" || name == "rad" || name == "sgn"
+    {
+        let arg: EvalValue = eval_instant(c.args[0u64], store, eval_ts_ms)?
+        match move arg {
+            .Vector(vec) => return eval_vector_math(name, move vec)?,
+            .Scalar(x) => {
+                // Prometheus special cases: `exp(+Inf|NaN)`, `ln/log2/log10(<=0|Inf|NaN)`
+                let single: Vec<InstantSample> = [InstantSample { labels: [], ts_ms: eval_ts_ms, value: x }]
+                return eval_vector_math(name, move single)?
+            },
+            _ => fail .TypeMismatch { message: "$name() requires vector argument" },
+        }
+    }
+
+    if name == "round" {
+        let arg0: EvalValue = eval_instant(c.args[0u64], store, eval_ts_ms)?
+        let to_nearest: f64 = if c.args.len() >= 2u64 {
+            match eval_instant(c.args[1u64], store, eval_ts_ms)? {
+                .Scalar(s) => s,
+                _ => fail .TypeMismatch { message: "round() second argument must be scalar" },
+            }
+        } else {
+            1.0
+        }
+        match move arg0 {
+            .Vector(vec) => {
+                let out: Vec<InstantSample> = Vec.with_capacity<InstantSample>(vec.len())
+                for item in move vec {
+                    let y: f64 = if to_nearest == 0.0 {
+                        std.f64.NAN
+                    } else {
+                        std.f64.floor(item.value / to_nearest + 0.5) * to_nearest
+                    }
+                    out.push(InstantSample {
+                        labels: labels_drop_name(item.labels.view_of()),
+                        ts_ms: item.ts_ms,
+                        value: y,
+                    })
+                }
+                return .Vector(move out)
+            },
+            _ => fail .TypeMismatch { message: "round() requires vector argument" },
+        }
+    }
+
+    if name == "clamp" || name == "clamp_min" || name == "clamp_max" {
+        let arg0: EvalValue = eval_instant(c.args[0u64], store, eval_ts_ms)?
+        let vec: Vec<InstantSample> = match move arg0 {
+            .Vector(v) => move v,
+            _ => fail .TypeMismatch { message: "$name() requires vector first argument" },
+        }
+        let s1: f64 = match eval_instant(c.args[1u64], store, eval_ts_ms)? {
+            .Scalar(s) => s,
+            _ => fail .TypeMismatch { message: "$name() requires scalar bound" },
+        }
+        let s2: f64 = if name == "clamp" {
+            match eval_instant(c.args[2u64], store, eval_ts_ms)? {
+                .Scalar(s) => s,
+                _ => fail .TypeMismatch { message: "clamp() requires scalar max bound" },
+            }
+        } else {
+            0.0
+        }
+        if name == "clamp" && s1 > s2 { return .Vector([]) }
+
+        let out: Vec<InstantSample> = Vec.with_capacity<InstantSample>(vec.len())
+        for item in move vec {
+            let v: f64 = item.value
+            let y: f64 = if name == "clamp" {
+                if std.f64.is_nan(s1) || std.f64.is_nan(s2) { std.f64.NAN }
+                else if v < s1 { s1 }
+                else if v > s2 { s2 }
+                else { v }
+            } else if name == "clamp_min" {
+                if std.f64.is_nan(s1) { std.f64.NAN } else if v < s1 { s1 } else { v }
+            } else {
+                if std.f64.is_nan(s1) { std.f64.NAN } else if v > s1 { s1 } else { v }
+            }
+            out.push(InstantSample {
+                labels: labels_drop_name(item.labels.view_of()),
+                ts_ms: item.ts_ms,
+                value: y,
+            })
+        }
+        return .Vector(move out)
+    }
+
+    if name == "sort" || name == "sort_desc" {
+        let arg0: EvalValue = eval_instant(c.args[0u64], store, eval_ts_ms)?
+        let vec: Vec<InstantSample> = match move arg0 {
+            .Vector(v) => move v,
+            _ => fail .TypeMismatch { message: "$name() requires vector argument" },
+        }
+        if name == "sort" {
+            vec.sort_by { (x: InstantSample, y: InstantSample) -> Ordering =>
+                if std.f64.is_nan(x.value) && std.f64.is_nan(y.value) { .Equal }
+                else if std.f64.is_nan(x.value) { .Greater }
+                else if std.f64.is_nan(y.value) { .Less }
+                else if x.value < y.value { .Less }
+                else if x.value > y.value { .Greater }
+                else { .Equal }
+            }
+        } else {
+            vec.sort_by { (x: InstantSample, y: InstantSample) -> Ordering =>
+                if std.f64.is_nan(x.value) && std.f64.is_nan(y.value) { .Equal }
+                else if std.f64.is_nan(x.value) { .Greater }
+                else if std.f64.is_nan(y.value) { .Less }
+                else if x.value > y.value { .Less }
+                else if x.value < y.value { .Greater }
+                else { .Equal }
+            }
+        }
+        return .Vector(move vec)
+    }
+
+    if name == "histogram_quantile" {
+        let q: f64 = match eval_instant(c.args[0u64], store, eval_ts_ms)? {
+            .Scalar(v) => v,
+            _ => fail .TypeMismatch { message: "histogram_quantile() requires scalar quantile" },
+        }
+        let vec: Vec<InstantSample> = match eval_instant(c.args[1u64], store, eval_ts_ms)? {
+            .Vector(v) => move v,
+            _ => fail .TypeMismatch { message: "histogram_quantile() requires vector buckets" },
+        }
+        return eval_histogram_quantile(q, move vec, eval_ts_ms)
+    }
+
+    if name == "label_join" {
+        let vec: Vec<InstantSample> = match eval_instant(c.args[0u64], store, eval_ts_ms)? {
+            .Vector(v) => move v,
+            _ => fail .TypeMismatch { message: "label_join() requires vector" },
+        }
+        let dst: str = match eval_instant(c.args[1u64], store, eval_ts_ms)? {
+            .String(s) => move s,
+            _ => fail .TypeMismatch { message: "label_join() requires string dst" },
+        }
+        let sep: str = match eval_instant(c.args[2u64], store, eval_ts_ms)? {
+            .String(s) => move s,
+            _ => fail .TypeMismatch { message: "label_join() requires string separator" },
+        }
+        let src_names: Vec<str> = []
+        for i in 3u64..c.args.len() {
+            match eval_instant(c.args[i], store, eval_ts_ms)? {
+                .String(s) => src_names.push(move s),
+                _ => fail .TypeMismatch { message: "label_join() requires string src label" },
+            }
+        }
+        let out: Vec<InstantSample> = Vec.with_capacity<InstantSample>(vec.len())
+        for item in move vec {
+            let joined: str = ""
+            for i in 0u64..src_names.len() {
+                if i > 0u64 { joined.push(sep) }
+                joined.push(label_get(item.labels.view_of(), src_names[i]))
+            }
+            let lbls: Vec<LabelPair> = move item.labels
+            labels_set(mut lbls, dst, joined)
+            out.push(InstantSample { labels: move lbls, ts_ms: item.ts_ms, value: item.value })
+        }
+        return .Vector(move out)
+    }
+
+    if name == "label_replace" {
+        let vec: Vec<InstantSample> = match eval_instant(c.args[0u64], store, eval_ts_ms)? {
+            .Vector(v) => move v,
+            _ => fail .TypeMismatch { message: "label_replace() requires vector" },
+        }
+        let dst: str = match eval_instant(c.args[1u64], store, eval_ts_ms)? {
+            .String(s) => move s,
+            _ => fail .TypeMismatch { message: "label_replace() requires string dst" },
+        }
+        let repl: str = match eval_instant(c.args[2u64], store, eval_ts_ms)? {
+            .String(s) => move s,
+            _ => fail .TypeMismatch { message: "label_replace() requires string replacement" },
+        }
+        let src: str = match eval_instant(c.args[3u64], store, eval_ts_ms)? {
+            .String(s) => move s,
+            _ => fail .TypeMismatch { message: "label_replace() requires string src" },
+        }
+        let pat: str = match eval_instant(c.args[4u64], store, eval_ts_ms)? {
+            .String(s) => move s,
+            _ => fail .TypeMismatch { message: "label_replace() requires string regex" },
+        }
+        let re: regex.Matcher = compile_promql_regex(pat) catch {
+            ParseError.RegexError { pattern, message } => fail .RegexError { pattern, message },
+            ParseError.LexError { pos: _, message } => fail .RegexError { pattern: pat.clone(), message },
+            ParseError.SyntaxError { pos: _, message } => fail .RegexError { pattern: pat.clone(), message },
+            ParseError.SemanticError { message } => fail .RegexError { pattern: pat.clone(), message },
+            ParseError.DurationError { message } => fail .RegexError { pattern: pat.clone(), message },
+            ParseError.NumberError { message } => fail .RegexError { pattern: pat.clone(), message },
+            ParseError.DepthLimitExceeded { max_depth: _ } => fail .RegexError { pattern: pat.clone(), message: "regex error" },
+        }
+        let out: Vec<InstantSample> = Vec.with_capacity<InstantSample>(vec.len())
+        for item in move vec {
+            let src_val: str = label_get(item.labels.view_of(), src)
+            let lbls: Vec<LabelPair> = move item.labels
+            if re.captures(src_val) is .Some(caps) {
+                let expanded: str = expand_label_replacement(repl, src_val, caps)
+                labels_set(mut lbls, dst, expanded)
+            }
+            out.push(InstantSample { labels: move lbls, ts_ms: item.ts_ms, value: item.value })
+        }
+        return .Vector(move out)
+    }
+
+    // Range / over_time functions
+    if name == "quantile_over_time" {
+        let q: f64 = match eval_instant(c.args[0u64], store, eval_ts_ms)? {
+            .Scalar(v) => v,
+            _ => fail .TypeMismatch { message: "quantile_over_time() requires scalar quantile" },
+        }
+        let mat: Vec<RangeSeries> = match eval_instant(c.args[1u64], store, eval_ts_ms)? {
+            .Matrix(m) => move m,
+            _ => fail .TypeMismatch { message: "quantile_over_time() requires matrix" },
+        }
+        let rms: i64 = expr_range_ms(c.args[1u64])
+        let tts: i64 = expr_target_ts(c.args[1u64], eval_ts_ms)
+        return eval_over_time(name, move mat, rms, tts, eval_ts_ms, .Some(q))?
+    }
+
+    if name == "predict_linear" {
+        let mat: Vec<RangeSeries> = match eval_instant(c.args[0u64], store, eval_ts_ms)? {
+            .Matrix(m) => move m,
+            _ => fail .TypeMismatch { message: "predict_linear() requires matrix" },
+        }
+        let t_ahead: f64 = match eval_instant(c.args[1u64], store, eval_ts_ms)? {
+            .Scalar(v) => v,
+            _ => fail .TypeMismatch { message: "predict_linear() requires scalar seconds" },
+        }
+        let rms: i64 = expr_range_ms(c.args[0u64])
+        let tts: i64 = expr_target_ts(c.args[0u64], eval_ts_ms)
+        return eval_over_time(name, move mat, rms, tts, eval_ts_ms, .Some(t_ahead))?
+    }
+
+    if name == "rate" || name == "irate" || name == "increase" || name == "delta" || name == "idelta"
+        || name == "deriv" || name == "changes" || name == "resets"
+        || name == "avg_over_time" || name == "sum_over_time"
+        || name == "min_over_time" || name == "max_over_time"
+        || name == "count_over_time" || name == "last_over_time"
+        || name == "first_over_time" || name == "present_over_time"
+        || name == "absent_over_time" || name == "stddev_over_time" || name == "stdvar_over_time"
+    {
+        let mat: Vec<RangeSeries> = match eval_instant(c.args[0u64], store, eval_ts_ms)? {
+            .Matrix(m) => move m,
+            _ => fail .TypeMismatch { message: "$name() requires matrix argument" },
+        }
+        let rms: i64 = expr_range_ms(c.args[0u64])
+        let tts: i64 = expr_target_ts(c.args[0u64], eval_ts_ms)
+        return eval_over_time(name, move mat, rms, tts, eval_ts_ms, .None)?
+    }
+
+    fail .Unsupported { message: "evaluation not yet implemented for function '$name'" }
+}
+
+/// Expand `$1`, `$2`, `${1}`, `$$` capture references in `label_replace` replacement template.
+priv fn expand_label_replacement(tpl: str, hay: str, caps: regex.Captures) -> str {
+    let bytes: [u8] = tpl
+    let n: u64 = bytes.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if bytes[i] == '$' && i + 1u64 < n {
+            let next: u8 = bytes[i + 1u64]
+            if next == '$' {
+                out.push_byte('$')
+                i += 2u64
+            } else if next == '{' {
+                let j: u64 = i + 2u64
+                while j < n && bytes[j] != '}' { j += 1u64 }
+                if j < n {
+                    let inner: str = tpl[(i + 2u64)..j]
+                    let parsed: Option<u64> = try std.text.parse_u64(inner)
+                    if parsed is .Some(idx) {
+                        if caps.group(idx) is .Some(sp) {
+                            out.push_str(hay[sp.0..sp.1])
+                        }
+                    }
+                    i = j + 1u64
+                } else {
+                    out.push_byte('$')
+                    i += 1u64
+                }
+            } else if is_ascii_digit(next) {
+                let j: u64 = i + 1u64
+                let idx: u64 = 0u64
+                while j < n && is_ascii_digit(bytes[j]) {
+                    idx = idx * 10u64 + (bytes[j] - '0').to_u64()
+                    j += 1u64
+                }
+                if caps.group(idx) is .Some(sp) {
+                    out.push_str(hay[sp.0..sp.1])
+                }
+                i = j
+            } else {
+                out.push_byte('$')
+                i += 1u64
+            }
+        } else {
+            out.push_byte(bytes[i])
+            i += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

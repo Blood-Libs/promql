@@ -1,0 +1,381 @@
+/// Canonical PromQL formatter and multi-line indented prettifier (matching promql-parser).
+namespace promql
+
+/// Default line width threshold used by `prettify`.
+pub const DEFAULT_MAX_LINE_WIDTH: u64 = 100u64
+
+/// Format a label name, quoting it if it is not a classic ASCII label identifier.
+priv fn format_label_name(label: str) -> str {
+    if is_valid_label(label) {
+        label.clone()
+    } else {
+        let esc: str = escape_string(label)
+        "\"$esc\""
+    }
+}
+
+/// Format a comma-separated list of grouping labels (`a, b, "utf.8"`).
+priv fn format_label_list(labels: [str]) -> str {
+    let out: str = ""
+    for i in 0u64..labels.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(format_label_name(labels[i]))
+    }
+    out
+}
+
+/// Format a single `Matcher` (`name="value"`).
+pub fn format_matcher(m: Matcher) -> str {
+    let k: str = format_label_name(m.name)
+    let op: str = m.op.display()
+    let v: str = escape_string(m.value)
+    "$k$op\"$v\""
+}
+
+/// Format a `Matchers` collection (sorting simple AND matchers canonically, preserving OR groups).
+pub fn format_matchers(ms: Matchers) -> str {
+    if ms.or_matchers.is_empty() {
+        if ms.matchers.is_empty() { return "" }
+        let parts: Vec<str> = Vec.with_capacity<str>(ms.matchers.len())
+        for m in ms.matchers {
+            parts.push(format_matcher(m))
+        }
+        parts.sort()
+        let out: str = ""
+        for i in 0u64..parts.len() {
+            if i > 0u64 { out.push(",") }
+            out.push(parts[i])
+        }
+        return out
+    }
+
+    let out: str = ""
+    for gi in 0u64..ms.or_matchers.len() {
+        if gi > 0u64 { out.push(" or ") }
+        let group: [Matcher] = ms.or_matchers[gi].view_of()
+        for mi in 0u64..group.len() {
+            if mi > 0u64 { out.push(", ") }
+            out.push(format_matcher(group[mi]))
+        }
+    }
+    out
+}
+
+/// Format an `AtModifier` (`@ start()`, `@ end()`, or `@ 100.000`).
+pub fn format_at_modifier(at_mod: AtModifier) -> str {
+    match at_mod {
+        .Start => "@ start()",
+        .End => "@ end()",
+        .Timestamp(ts) => {
+            let fixed: str = std.text.fmt_f64_fixed(ts, 3u64)
+            "@ $fixed"
+        },
+    }
+}
+
+/// Format an `Offset` (`5m` or `-5m`).
+pub fn format_offset(off: Offset) -> str {
+    match off {
+        .Pos(ms) => format_duration(ms),
+        .Neg(ms) => {
+            let d: str = format_duration(ms)
+            "-$d"
+        },
+    }
+}
+
+/// Format a `BinModifier` with leading space when non-empty (e.g. `" on (a) group_left (b)"`).
+pub fn format_bin_modifier(m: BinModifier) -> str {
+    let s: str = ""
+    if m.return_bool {
+        s.push("bool ")
+    }
+    if m.matching is .Some(mg) {
+        match mg {
+            .On(ls) => {
+                let ls_s: str = format_label_list(ls.view_of())
+                s.push("on ($ls_s) ")
+            },
+            .Ignoring(ls) => {
+                if !ls.is_empty() {
+                    let ls_s: str = format_label_list(ls.view_of())
+                    s.push("ignoring ($ls_s) ")
+                }
+            },
+        }
+    }
+    match m.card {
+        .ManyToOne(ls) => {
+            let ls_s: str = format_label_list(ls.view_of())
+            s.push("group_left ($ls_s) ")
+        },
+        .OneToMany(ls) => {
+            let ls_s: str = format_label_list(ls.view_of())
+            s.push("group_right ($ls_s) ")
+        },
+        _ => {},
+    }
+    if m.fill_values is .Some(fv) {
+        match (fv.lhs, fv.rhs) {
+            (.Some(l), .Some(r)) => {
+                if f64_ast_eq(l, r) {
+                    let ls: str = format_f64(l)
+                    s.push("fill ($ls) ")
+                } else {
+                    let ls: str = format_f64(l)
+                    let rs: str = format_f64(r)
+                    s.push("fill_left ($ls) fill_right ($rs) ")
+                }
+            },
+            (.Some(l), .None) => {
+                let ls: str = format_f64(l)
+                s.push("fill_left ($ls) ")
+            },
+            (.None, .Some(r)) => {
+                let rs: str = format_f64(r)
+                s.push("fill_right ($rs) ")
+            },
+            (.None, .None) => {},
+        }
+    }
+
+    let trimmed: str = s.trim_end()
+    if trimmed.is_empty() {
+        ""
+    } else {
+        " $trimmed"
+    }
+}
+
+priv fn format_agg_header(a: AggregateExpr) -> str {
+    let out: str = a.op.display()
+    if a.modifier is .Some(m) {
+        match m {
+            .Without(ls) => {
+                let ls_s: str = format_label_list(ls.view_of())
+                out.push(" without ($ls_s) ")
+            },
+            .By(ls) => {
+                if !ls.is_empty() {
+                    let ls_s: str = format_label_list(ls.view_of())
+                    out.push(" by ($ls_s) ")
+                }
+            },
+        }
+    }
+    out
+}
+
+priv fn format_bin_op_with_modifier(b: BinaryExpr) -> str {
+    let op_s: str = b.op.display()
+    match b.modifier {
+        .Some(m) => {
+            let ms: str = format_bin_modifier(m)
+            "$op_s$ms"
+        },
+        .None => op_s,
+    }
+}
+
+priv fn format_subquery_suffix(sq: SubqueryExpr) -> str {
+    let range_s: str = format_duration(sq.range_ms)
+    let step_s: str = match sq.step_ms {
+        .Some(ms) => format_duration(ms),
+        .None => "",
+    }
+    let out: str = "[$range_s:$step_s]"
+    if sq.at is .Some(at_mod) {
+        out.push(" ")
+        out.push(format_at_modifier(at_mod))
+    }
+    if sq.offset is .Some(off) {
+        out.push(" offset ")
+        out.push(format_offset(off))
+    }
+    out
+}
+
+/// Format any PromQL `Expr` into canonical single-line PromQL text.
+pub fn format(expr: Expr) -> str {
+    match expr {
+        .Aggregate(a) => {
+            let out: str = format_agg_header(a)
+            out.push("(")
+            if a.param is .Some(p) {
+                out.push(format(p.view()))
+                out.push(", ")
+            }
+            out.push(format(a.expr.view()))
+            out.push(")")
+            out
+        },
+        .Unary(u) => {
+            let inner: str = format(u.expr.view())
+            match u.op {
+                .Neg => "-$inner",
+                .Pos => "+$inner",
+            }
+        },
+        .Binary(b) => {
+            let lhs: str = format(b.lhs.view())
+            let op_m: str = format_bin_op_with_modifier(b)
+            let rhs: str = format(b.rhs.view())
+            "$lhs $op_m $rhs"
+        },
+        .Paren(inner) => {
+            let s: str = format(inner.view())
+            "($s)"
+        },
+        .Subquery(sq) => {
+            let inner: str = format(sq.expr.view())
+            let suffix: str = format_subquery_suffix(sq)
+            "$inner$suffix"
+        },
+        .NumberLiteral(v) => format_f64(v),
+        .StringLiteral(s) => {
+            let esc: str = escape_string(s)
+            "\"$esc\""
+        },
+        .VectorSelector(vs) => {
+            let out: str = ""
+            if vs.name is .Some(name) {
+                out.push(name)
+            }
+            let ms: str = format_matchers(vs.matchers)
+            if !ms.is_empty() {
+                out.push("{")
+                out.push(ms)
+                out.push("}")
+            }
+            if vs.at is .Some(at_mod) {
+                out.push(" ")
+                out.push(format_at_modifier(at_mod))
+            }
+            if vs.offset is .Some(off) {
+                out.push(" offset ")
+                out.push(format_offset(off))
+            }
+            out
+        },
+        .MatrixSelector(ms) => {
+            let out: str = ""
+            if ms.vs.name is .Some(name) {
+                out.push(name)
+            }
+            let matchers_s: str = format_matchers(ms.vs.matchers)
+            if !matchers_s.is_empty() {
+                out.push("{")
+                out.push(matchers_s)
+                out.push("}")
+            }
+            let dur: str = format_duration(ms.range_ms)
+            out.push("[$dur]")
+            if ms.vs.at is .Some(at_mod) {
+                out.push(" ")
+                out.push(format_at_modifier(at_mod))
+            }
+            if ms.vs.offset is .Some(off) {
+                out.push(" offset ")
+                out.push(format_offset(off))
+            }
+            out
+        },
+        .Call(c) => {
+            let out: str = c.func_name.clone()
+            out.push("(")
+            for i in 0u64..c.args.len() {
+                if i > 0u64 { out.push(", ") }
+                out.push(format(c.args[i]))
+            }
+            out.push(")")
+            out
+        },
+    }
+}
+
+priv fn make_indent(level: u64) -> str {
+    std.text.repeat("  ", level)
+}
+
+/// Format an `Expr` with multi-line indentation (2 spaces per level) using the default width of 100 chars.
+pub fn prettify(expr: Expr) -> str {
+    pretty_at(expr, 0u64, DEFAULT_MAX_LINE_WIDTH)
+}
+
+/// Format an `Expr` with multi-line indentation, breaking nodes whose compact form exceeds `max_width`.
+pub fn prettify_with_width(expr: Expr, max_width: u64) -> str {
+    pretty_at(expr, 0u64, max_width)
+}
+
+priv fn pretty_at(expr: Expr, level: u64, max_width: u64) -> str {
+    match expr {
+        .NumberLiteral(_) | .StringLiteral(_) | .VectorSelector(_) | .MatrixSelector(_) => {
+            let ind: str = make_indent(level)
+            let flat: str = format(expr)
+            "$ind$flat"
+        },
+        .Unary(u) => {
+            let ind: str = make_indent(level)
+            let inner: str = pretty_at(u.expr.view(), level, max_width).trim_start()
+            match u.op {
+                .Neg => "$ind-$inner",
+                .Pos => "$ind+$inner",
+            }
+        },
+        .Subquery(sq) => {
+            let inner: str = pretty_at(sq.expr.view(), level, max_width)
+            let suffix: str = format_subquery_suffix(sq)
+            "$inner$suffix"
+        },
+        .Aggregate(a) => {
+            let flat: str = format(expr)
+            let ind: str = make_indent(level)
+            if flat.len() <= max_width {
+                return "$ind$flat"
+            }
+            let header: str = format_agg_header(a)
+            let out: str = "$ind$header(\n"
+            if a.param is .Some(p) {
+                out.push(pretty_at(p.view(), level + 1u64, max_width))
+                out.push(",\n")
+            }
+            out.push(pretty_at(a.expr.view(), level + 1u64, max_width))
+            out.push("\n$ind)")
+            out
+        },
+        .Binary(b) => {
+            let flat: str = format(expr)
+            let ind: str = make_indent(level)
+            if flat.len() <= max_width {
+                return "$ind$flat"
+            }
+            let lhs: str = pretty_at(b.lhs.view(), level + 1u64, max_width)
+            let op_m: str = format_bin_op_with_modifier(b)
+            let rhs: str = pretty_at(b.rhs.view(), level + 1u64, max_width)
+            "$lhs\n$ind$op_m\n$rhs"
+        },
+        .Paren(inner) => {
+            let flat: str = format(expr)
+            let ind: str = make_indent(level)
+            if flat.len() <= max_width {
+                return "$ind$flat"
+            }
+            let body: str = pretty_at(inner.view(), level + 1u64, max_width)
+            "$ind(\n$body\n$ind)"
+        },
+        .Call(c) => {
+            let flat: str = format(expr)
+            let ind: str = make_indent(level)
+            if flat.len() <= max_width {
+                return "$ind$flat"
+            }
+            let out: str = "$ind${c.func_name}(\n"
+            for i in 0u64..c.args.len() {
+                if i > 0u64 { out.push(",\n") }
+                out.push(pretty_at(c.args[i], level + 1u64, max_width))
+            }
+            out.push("\n$ind)")
+            out
+        },
+    }
+}

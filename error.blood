@@ -1,0 +1,48 @@
+/// Error types for PromQL lexing, parsing, semantic validation, and instant evaluation.
+namespace promql
+
+/// Error produced during PromQL lexing, parsing, or semantic validation.
+@derive(Eq, Show)
+pub enum ParseError {
+    LexError { pos: u64, message: str },
+    SyntaxError { pos: u64, message: str },
+    SemanticError { message: str },
+    DurationError { message: str },
+    NumberError { message: str },
+    RegexError { pattern: str, message: str },
+    DepthLimitExceeded { max_depth: u64 },
+}
+
+/// Extract a human-readable message from a `ParseError`.
+pub fn ParseError.message(e: ParseError) -> str {
+    match e {
+        .LexError { message, .. } => message.clone(),
+        .SyntaxError { message, .. } => message.clone(),
+        .SemanticError { message } => message.clone(),
+        .DurationError { message } => message.clone(),
+        .NumberError { message } => message.clone(),
+        .RegexError { message, .. } => message.clone(),
+        .DepthLimitExceeded { max_depth } => "maximum expression nesting depth exceeded ($max_depth)",
+    }
+}
+
+/// Error produced during in-memory PromQL evaluation.
+@derive(Eq, Show)
+pub enum EvalError {
+    Unsupported { message: str },
+    TypeMismatch { message: str },
+    InvalidArgument { message: str },
+    DuplicateSeries { message: str },
+    RegexError { pattern: str, message: str },
+}
+
+/// Extract a human-readable message from an `EvalError`.
+pub fn EvalError.message(e: EvalError) -> str {
+    match e {
+        .Unsupported { message } => message.clone(),
+        .TypeMismatch { message } => message.clone(),
+        .InvalidArgument { message } => message.clone(),
+        .DuplicateSeries { message } => message.clone(),
+        .RegexError { message, .. } => message.clone(),
+    }
+}

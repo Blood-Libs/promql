@@ -1,0 +1,176 @@
+/// Unit tests for PromQL durations, numbers, string unquoting/escaping, labels, and regexes.
+namespace promql
+
+priv fn assert_dur_ok(s: str, expected_ms: i64) needs { std.r#test.Asserts } {
+    let r: Result<i64, ParseError> = try parse_duration(s)
+    match r {
+        .Ok(got) => assert got == expected_ms,
+        .Err(e) => {
+            let msg: str = e.message()
+            std.r#test.fail_msg("expected valid duration for '$s', got error: $msg")
+        },
+    }
+}
+
+priv fn assert_dur_err(s: str) {
+    let r: Result<i64, ParseError> = try parse_duration(s)
+    assert r.is_err()
+}
+
+test "parse_duration valid compound and float durations" {
+    assert_dur_ok("324ms", 324i64)
+    assert_dur_ok("3s", 3_000i64)
+    assert_dur_ok("5m", 5i64 * MS_MINUTE)
+    assert_dur_ok("1h", MS_HOUR)
+    assert_dur_ok("4d", 4i64 * MS_DAY)
+    assert_dur_ok("4d1h", 4i64 * MS_DAY + MS_HOUR)
+    assert_dur_ok("14d", 14i64 * MS_DAY)
+    assert_dur_ok("3w", 3i64 * MS_WEEK)
+    assert_dur_ok("3w2d1h", 3i64 * MS_WEEK + 2i64 * MS_DAY + MS_HOUR)
+    assert_dur_ok("10y", 10i64 * MS_YEAR)
+    assert_dur_ok("1h30m15s500ms", MS_HOUR + 30i64 * MS_MINUTE + 15_500i64)
+    assert_dur_ok("1y2w3d4h5m6s7ms", MS_YEAR + 2i64 * MS_WEEK + 3i64 * MS_DAY + 4i64 * MS_HOUR + 5i64 * MS_MINUTE + 6_007i64)
+    assert_dur_ok("0.5", 500i64)
+    assert_dur_ok(".5", 500i64)
+    assert_dur_ok("1", 1_000i64)
+    assert_dur_ok("11.2345", 11_235i64)
+    assert_dur_ok("4.18", 4_180i64)
+    assert_dur_ok("4.018", 4_018i64)
+    assert_dur_ok("3600ms", 3_600i64)
+}
+
+test "parse_duration rejects invalid ordering, duplicates, zero, negative, and overflow" {
+    let invalid: Vec<str> = [
+        "", "0", "0w", "0s", "0ms", "-1w", "1.5d", "d",
+        "1y1m1d", "5m1h", "5m1m", "5y1hs", "1ms1s", "1s2s",
+        "1h2h", "9999999999999999999999y",
+    ]
+    for s in invalid {
+        assert_dur_err(s)
+    }
+}
+
+test "format_duration matches Prometheus canonical output" {
+    assert format_duration(0i64) == "0s"
+    assert format_duration(324i64) == "324ms"
+    assert format_duration(3_000i64) == "3s"
+    assert format_duration(5i64 * MS_MINUTE) == "5m"
+    assert format_duration(5i64 * MS_MINUTE + 500i64) == "5m500ms"
+    assert format_duration(MS_HOUR) == "1h"
+    assert format_duration(4i64 * MS_DAY) == "4d"
+    assert format_duration(4i64 * MS_DAY + MS_HOUR) == "4d1h"
+    assert format_duration(4i64 * MS_DAY + 2i64 * MS_HOUR + 10i64 * MS_MINUTE) == "4d2h10m"
+    assert format_duration(14i64 * MS_DAY) == "2w"
+    assert format_duration(3i64 * MS_WEEK) == "3w"
+    assert format_duration(3i64 * MS_WEEK + 49i64 * MS_HOUR) == "23d1h"
+    assert format_duration(10i64 * MS_YEAR) == "10y"
+    assert format_duration(MS_YEAR + 2i64 * MS_WEEK + 3i64 * MS_DAY) == "382d"
+}
+
+test "parse_number handles decimal, float, scientific, hex, octal, underscores, Inf, and NaN" {
+    assert parse_number("0x2f")? == 47.0
+    assert parse_number("+0x2f")? == 47.0
+    assert parse_number("- 0x2f ")? == -47.0
+    assert parse_number("0x1F_FF")? == 8191.0
+    assert parse_number("017")? == 15.0
+    assert parse_number("-017")? == -15.0
+    assert parse_number("+017")? == 15.0
+    assert parse_number("0755")? == 493.0
+    assert parse_number("089")? == 89.0
+    assert parse_number("+089")? == 89.0
+    assert parse_number("-089")? == -89.0
+    assert parse_number("2023.0128")? == 2023.0128
+    assert parse_number("-4.14")? == -4.14
+    assert parse_number("+3.718")? == 3.718
+    assert parse_number("-0.14")? == -0.14
+    assert parse_number("1_000")? == 1000.0
+    assert parse_number("1_000_000.25_5")? == 1000000.255
+    assert parse_number("5e-3")? == 0.005
+    assert parse_number("1e1_0")? == 1e10
+    assert parse_number("0")? == 0.0
+    assert parse_number("+0")? == 0.0
+    assert parse_number("-0")? == 0.0
+    assert parse_number("Inf")? == std.f64.INFINITY
+    assert parse_number("INF")? == std.f64.INFINITY
+    assert parse_number("+inf")? == std.f64.INFINITY
+    assert parse_number("-Inf")? == std.f64.NEG_INFINITY
+    assert std.f64.is_nan(parse_number("NaN")?)
+    assert std.f64.is_nan(parse_number("nan")?)
+    assert std.f64.is_nan(parse_number("NAN")?)
+
+    let bad: Vec<str> = [
+        "rust", "0xgolang", "0clojure", "1__000", "1_000_", "_1000", "1_.5", "1._5", "0x",
+    ]
+    for s in bad {
+        let r: Result<f64, ParseError> = try parse_number(s)
+        assert r.is_err()
+    }
+}
+
+test "unquote_string and escape_string handle all escapes, UTF-8 byte sequences, and errors" {
+    assert unquote_string("\"hello\"")? == "hello"
+    assert unquote_string("'hello'")? == "hello"
+    assert unquote_string("`hello`")? == "hello"
+    assert unquote_string("\"\"")? == ""
+    assert unquote_string("''")? == ""
+    assert unquote_string("``")? == ""
+    assert unquote_string("\"\\n\\r\\t\\\\\\\"\"")? == "\n\r\t\\\""
+    assert unquote_string("'\\''")? == "'"
+    assert unquote_string("'It\"s'")? == "It\"s"
+    assert unquote_string("\"\\x48\\x65\\x6c\\x6c\\x6f\"")? == "Hello"
+    assert unquote_string("\"\\u0041\\u20AC\"")? == "A€"
+    assert unquote_string("\"\\U00000041\\U0001F600\"")? == "A😀"
+    assert unquote_string("\"\\101\\141\\040\"")? == "Aa "
+    assert unquote_string("\"\\xc3\\xbf\"")? == "ÿ"
+    assert unquote_string("\"\\303\\277\"")? == "ÿ"
+    assert unquote_string("\"\\xf0\\x9f\\xa6\\x80\"")? == "🦀"
+    assert unquote_string("`hello\nworld`")? == "hello\nworld"
+    assert unquote_string("`hello\\nworld`")? == "hello\\nworld"
+
+    let invalid: Vec<str> = [
+        "\"", "'", "`", "\"hello'", "'hello\"", "`hello\"",
+        "\"hello\nworld\"", "'hello\nworld'", "`hello`world`",
+        "\"\\x\"", "\"\\x4\"", "\"\\x4G\"",
+        "\"\\u123\"", "\"\\U1234567\"", "\"\\U11000000\"", "\"\\uD800\"",
+        "\"\\1\"", "\"\\12\"", "\"\\400\"", "\"\\8\"",
+        "\"\\xff\"", "\"\\xc3\"", "\"\\377\"",
+        "\"\\'\"", "\"\\",
+    ]
+    for s in invalid {
+        let r: Result<str, ParseError> = try unquote_string(s)
+        assert r.is_err()
+    }
+
+    let roundtrips: Vec<str> = [
+        "hello", "flagd\\.eval", "a\\|b", "C:\\\\Windows", "say \"hi\"", "line1\nline2\t\r",
+    ]
+    for val in roundtrips {
+        let esc: str = escape_string(val)
+        let quoted: str = "\"$esc\""
+        assert unquote_string(quoted)? == val
+    }
+}
+
+test "is_valid_label, is_valid_metric_name, and compile_promql_regex" {
+    assert is_valid_label("foo")
+    assert is_valid_label("_bar_123")
+    assert !is_valid_label("")
+    assert !is_valid_label("1abc")
+    assert !is_valid_label("a:b")
+    assert !is_valid_label("service.name")
+
+    assert is_valid_metric_name("http:requests:total")
+    assert is_valid_metric_name(":recording_rule")
+    assert !is_valid_metric_name("")
+    assert !is_valid_metric_name("1metric")
+
+    // Regex with valid quantifier vs Go literal braces `{abc}`
+    let m1: regex.Matcher = compile_promql_regex("bc{2}")?
+    assert m1.matches("bcc")
+    assert !m1.matches("bc")
+    let m2: regex.Matcher = compile_promql_regex("bc{abc}")?
+    assert m2.matches("bc{abc}")
+    assert !m2.matches("bcabc")
+    let bad: Result<regex.Matcher, ParseError> = try compile_promql_regex("[unclosed")
+    assert bad.is_err()
+}

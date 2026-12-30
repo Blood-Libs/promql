@@ -1,0 +1,292 @@
+/// Registry of all Prometheus 2.x/3.x built-in PromQL functions and custom function specs.
+namespace promql
+
+/// Type signature of a PromQL function.
+/// `variadic`: `0` = exact arity; `> 0` = bounded optional count (`min = args.len() - 1`, `max = min + variadic`);
+/// `< 0` = unbounded variadic (`min = args.len() - 1`).
+@derive(Eq, Show)
+pub struct FunctionSpec {
+    pub name: str,
+    pub arg_types: Vec<ValueType>,
+    pub variadic: i32,
+    pub return_type: ValueType,
+    pub experimental: bool,
+}
+
+/// Construct a `FunctionSpec`.
+pub fn FunctionSpec.new(
+    name: str,
+    move arg_types: Vec<ValueType>,
+    variadic: i32,
+    return_type: ValueType,
+    experimental: bool,
+) -> FunctionSpec {
+    FunctionSpec { name: name.clone(), arg_types: move arg_types, variadic, return_type, experimental }
+}
+
+priv fn fn_vec_to_vec(name: str, exp: bool) -> FunctionSpec {
+    FunctionSpec { name: name.clone(), arg_types: [.Vector], variadic: 0i32, return_type: .Vector, experimental: exp }
+}
+
+priv fn fn_mat_to_vec(name: str, exp: bool) -> FunctionSpec {
+    FunctionSpec { name: name.clone(), arg_types: [.Matrix], variadic: 0i32, return_type: .Vector, experimental: exp }
+}
+
+priv fn fn_opt_vec_to_vec(name: str, exp: bool) -> FunctionSpec {
+    FunctionSpec { name: name.clone(), arg_types: [.Vector], variadic: 1i32, return_type: .Vector, experimental: exp }
+}
+
+priv fn fn_zero_to_scalar(name: str, exp: bool) -> FunctionSpec {
+    FunctionSpec { name: name.clone(), arg_types: [], variadic: 0i32, return_type: .Scalar, experimental: exp }
+}
+
+/// Look up one of the 92 built-in Prometheus 2.x/3.x PromQL functions by exact name.
+pub fn lookup_builtin_function(name: str) -> Option<FunctionSpec> {
+    match name {
+        // Math & vector elementwise functions
+        "abs" => .Some(fn_vec_to_vec("abs", false)),
+        "absent" => .Some(fn_vec_to_vec("absent", false)),
+        "absent_over_time" => .Some(fn_mat_to_vec("absent_over_time", false)),
+        "acos" => .Some(fn_vec_to_vec("acos", false)),
+        "acosh" => .Some(fn_vec_to_vec("acosh", false)),
+        "asin" => .Some(fn_vec_to_vec("asin", false)),
+        "asinh" => .Some(fn_vec_to_vec("asinh", false)),
+        "atan" => .Some(fn_vec_to_vec("atan", false)),
+        "atanh" => .Some(fn_vec_to_vec("atanh", false)),
+        "avg_over_time" => .Some(fn_mat_to_vec("avg_over_time", false)),
+        "ceil" => .Some(fn_vec_to_vec("ceil", false)),
+        "changes" => .Some(fn_mat_to_vec("changes", false)),
+        "clamp" => .Some(FunctionSpec {
+            name: "clamp",
+            arg_types: [.Vector, .Scalar, .Scalar],
+            variadic: 0i32,
+            return_type: .Vector,
+            experimental: false,
+        }),
+        "clamp_max" => .Some(FunctionSpec {
+            name: "clamp_max",
+            arg_types: [.Vector, .Scalar],
+            variadic: 0i32,
+            return_type: .Vector,
+            experimental: false,
+        }),
+        "clamp_min" => .Some(FunctionSpec {
+            name: "clamp_min",
+            arg_types: [.Vector, .Scalar],
+            variadic: 0i32,
+            return_type: .Vector,
+            experimental: false,
+        }),
+        "cos" => .Some(fn_vec_to_vec("cos", false)),
+        "cosh" => .Some(fn_vec_to_vec("cosh", false)),
+        "count_over_time" => .Some(fn_mat_to_vec("count_over_time", false)),
+        "days_in_month" => .Some(fn_opt_vec_to_vec("days_in_month", false)),
+        "day_of_month" => .Some(fn_opt_vec_to_vec("day_of_month", false)),
+        "day_of_week" => .Some(fn_opt_vec_to_vec("day_of_week", false)),
+        "day_of_year" => .Some(fn_opt_vec_to_vec("day_of_year", false)),
+        "deg" => .Some(fn_vec_to_vec("deg", false)),
+        "delta" => .Some(fn_mat_to_vec("delta", false)),
+        "deriv" => .Some(fn_mat_to_vec("deriv", false)),
+        "double_exponential_smoothing" => .Some(FunctionSpec {
+            name: "double_exponential_smoothing",
+            arg_types: [.Matrix, .Scalar, .Scalar],
+            variadic: 0i32,
+            return_type: .Vector,
+            experimental: true,
+        }),
+        "holt_winters" => .Some(FunctionSpec {
+            name: "holt_winters",
+            arg_types: [.Matrix, .Scalar, .Scalar],
+            variadic: 0i32,
+            return_type: .Vector,
+            experimental: false,
+        }),
+        "end" => .Some(fn_zero_to_scalar("end", true)),
+        "exp" => .Some(fn_vec_to_vec("exp", false)),
+        "first_over_time" => .Some(fn_mat_to_vec("first_over_time", false)),
+        "floor" => .Some(fn_vec_to_vec("floor", false)),
+        "histogram_avg" => .Some(fn_vec_to_vec("histogram_avg", false)),
+        "histogram_count" => .Some(fn_vec_to_vec("histogram_count", false)),
+        "histogram_fraction" => .Some(FunctionSpec {
+            name: "histogram_fraction",
+            arg_types: [.Scalar, .Scalar, .Vector],
+            variadic: 0i32,
+            return_type: .Vector,
+            experimental: false,
+        }),
+        "histogram_quantile" => .Some(FunctionSpec {
+            name: "histogram_quantile",
+            arg_types: [.Scalar, .Vector],
+            variadic: 0i32,
+            return_type: .Vector,
+            experimental: false,
+        }),
+        "histogram_quantiles" => .Some(FunctionSpec {
+            name: "histogram_quantiles",
+            arg_types: [.Vector, .String, .Scalar, .Scalar],
+            variadic: 9i32,
+            return_type: .Vector,
+            experimental: true,
+        }),
+        "histogram_stddev" => .Some(fn_vec_to_vec("histogram_stddev", false)),
+        "histogram_stdvar" => .Some(fn_vec_to_vec("histogram_stdvar", false)),
+        "histogram_sum" => .Some(fn_vec_to_vec("histogram_sum", false)),
+        "hour" => .Some(fn_opt_vec_to_vec("hour", false)),
+        "idelta" => .Some(fn_mat_to_vec("idelta", false)),
+        "increase" => .Some(fn_mat_to_vec("increase", false)),
+        "info" => .Some(FunctionSpec {
+            name: "info",
+            arg_types: [.Vector, .Vector],
+            variadic: 1i32,
+            return_type: .Vector,
+            experimental: true,
+        }),
+        "integral" => .Some(FunctionSpec {
+            name: "integral",
+            arg_types: [.Matrix, .Scalar],
+            variadic: 1i32,
+            return_type: .Vector,
+            experimental: true,
+        }),
+        "irate" => .Some(fn_mat_to_vec("irate", false)),
+        "label_join" => .Some(FunctionSpec {
+            name: "label_join",
+            arg_types: [.Vector, .String, .String, .String],
+            variadic: -1i32,
+            return_type: .Vector,
+            experimental: false,
+        }),
+        "label_replace" => .Some(FunctionSpec {
+            name: "label_replace",
+            arg_types: [.Vector, .String, .String, .String, .String],
+            variadic: 0i32,
+            return_type: .Vector,
+            experimental: false,
+        }),
+        "last_over_time" => .Some(fn_mat_to_vec("last_over_time", false)),
+        "ln" => .Some(fn_vec_to_vec("ln", false)),
+        "log10" => .Some(fn_vec_to_vec("log10", false)),
+        "log2" => .Some(fn_vec_to_vec("log2", false)),
+        "mad_over_time" => .Some(fn_mat_to_vec("mad_over_time", true)),
+        "max_of" => .Some(FunctionSpec {
+            name: "max_of",
+            arg_types: [.Scalar, .Scalar],
+            variadic: 0i32,
+            return_type: .Scalar,
+            experimental: true,
+        }),
+        "max_over_time" => .Some(fn_mat_to_vec("max_over_time", false)),
+        "min_of" => .Some(FunctionSpec {
+            name: "min_of",
+            arg_types: [.Scalar, .Scalar],
+            variadic: 0i32,
+            return_type: .Scalar,
+            experimental: true,
+        }),
+        "min_over_time" => .Some(fn_mat_to_vec("min_over_time", false)),
+        "minute" => .Some(fn_opt_vec_to_vec("minute", false)),
+        "month" => .Some(fn_opt_vec_to_vec("month", false)),
+        "pi" => .Some(fn_zero_to_scalar("pi", false)),
+        "predict_linear" => .Some(FunctionSpec {
+            name: "predict_linear",
+            arg_types: [.Matrix, .Scalar],
+            variadic: 0i32,
+            return_type: .Vector,
+            experimental: false,
+        }),
+        "present_over_time" => .Some(fn_mat_to_vec("present_over_time", false)),
+        "quantile_over_time" => .Some(FunctionSpec {
+            name: "quantile_over_time",
+            arg_types: [.Scalar, .Matrix],
+            variadic: 0i32,
+            return_type: .Vector,
+            experimental: false,
+        }),
+        "rad" => .Some(fn_vec_to_vec("rad", false)),
+        "range" => .Some(fn_zero_to_scalar("range", true)),
+        "rate" => .Some(fn_mat_to_vec("rate", false)),
+        "resets" => .Some(fn_mat_to_vec("resets", false)),
+        "round" => .Some(FunctionSpec {
+            name: "round",
+            arg_types: [.Vector, .Scalar],
+            variadic: 1i32,
+            return_type: .Vector,
+            experimental: false,
+        }),
+        "scalar" => .Some(FunctionSpec {
+            name: "scalar",
+            arg_types: [.Vector],
+            variadic: 0i32,
+            return_type: .Scalar,
+            experimental: false,
+        }),
+        "sgn" => .Some(fn_vec_to_vec("sgn", false)),
+        "sin" => .Some(fn_vec_to_vec("sin", false)),
+        "sinh" => .Some(fn_vec_to_vec("sinh", false)),
+        "sort" => .Some(fn_vec_to_vec("sort", false)),
+        "sort_by_label" => .Some(FunctionSpec {
+            name: "sort_by_label",
+            arg_types: [.Vector, .String],
+            variadic: -1i32,
+            return_type: .Vector,
+            experimental: true,
+        }),
+        "sort_by_label_desc" => .Some(FunctionSpec {
+            name: "sort_by_label_desc",
+            arg_types: [.Vector, .String],
+            variadic: -1i32,
+            return_type: .Vector,
+            experimental: true,
+        }),
+        "sort_desc" => .Some(fn_vec_to_vec("sort_desc", false)),
+        "sqrt" => .Some(fn_vec_to_vec("sqrt", false)),
+        "start" => .Some(fn_zero_to_scalar("start", true)),
+        "start_timestamp" => .Some(fn_vec_to_vec("start_timestamp", true)),
+        "stddev_over_time" => .Some(fn_mat_to_vec("stddev_over_time", false)),
+        "stdvar_over_time" => .Some(fn_mat_to_vec("stdvar_over_time", false)),
+        "step" => .Some(fn_zero_to_scalar("step", true)),
+        "sum_over_time" => .Some(fn_mat_to_vec("sum_over_time", false)),
+        "tan" => .Some(fn_vec_to_vec("tan", false)),
+        "tanh" => .Some(fn_vec_to_vec("tanh", false)),
+        "time" => .Some(fn_zero_to_scalar("time", false)),
+        "timestamp" => .Some(fn_vec_to_vec("timestamp", false)),
+        "ts_of_first_over_time" => .Some(fn_mat_to_vec("ts_of_first_over_time", true)),
+        "ts_of_last_over_time" => .Some(fn_mat_to_vec("ts_of_last_over_time", true)),
+        "ts_of_max_over_time" => .Some(fn_mat_to_vec("ts_of_max_over_time", true)),
+        "ts_of_min_over_time" => .Some(fn_mat_to_vec("ts_of_min_over_time", true)),
+        "vector" => .Some(FunctionSpec {
+            name: "vector",
+            arg_types: [.Scalar],
+            variadic: 0i32,
+            return_type: .Vector,
+            experimental: false,
+        }),
+        "year" => .Some(fn_opt_vec_to_vec("year", false)),
+        _ => .None,
+    }
+}
+
+/// Look up a built-in function first, then check caller-supplied custom functions.
+pub fn lookup_function(name: str, extra: [FunctionSpec]) -> Option<FunctionSpec> {
+    if lookup_builtin_function(name) is .Some(spec) {
+        return .Some(spec)
+    }
+    for f in extra {
+        if f.name == name {
+            return .Some(f.clone())
+        }
+    }
+    .None
+}
+
+/// Validate that a list of custom functions does not conflict with any built-in Prometheus function.
+pub fn validate_extra_functions(extra: [FunctionSpec]) fails { ParseError } {
+    for f in extra {
+        if lookup_builtin_function(f.name) is .Some(_) {
+            let fn_name: str = f.name.clone()
+            fail .SemanticError {
+                message: "cannot register custom function \"$fn_name\": conflicts with built-in function",
+            }
+        }
+    }
+}

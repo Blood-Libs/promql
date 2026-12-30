@@ -1,0 +1,689 @@
+/// Utilities for PromQL durations, numeric literals, quoted strings, labels, and regexes.
+namespace promql
+
+pub const MS_MILLI: i64 = 1
+pub const MS_SECOND: i64 = 1000
+pub const MS_MINUTE: i64 = 60_000
+pub const MS_HOUR: i64 = 3_600_000
+pub const MS_DAY: i64 = 86_400_000
+pub const MS_WEEK: i64 = 604_800_000
+pub const MS_YEAR: i64 = 31_536_000_000
+
+/// Check if `b` is an ASCII digit `'0'..'9'`.
+@inline
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Check if `b` is an ASCII hex digit.
+@inline
+pub fn is_ascii_hexdigit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+/// Check if `b` is an ASCII identifier start (`'a'..'z'`, `'A'..'Z'`, `'_'`).
+@inline
+pub fn is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+/// Check if `b` is an ASCII identifier continuation (`is_alpha` or digit).
+@inline
+pub fn is_alnum(b: u8) -> bool {
+    is_alpha(b) || is_ascii_digit(b)
+}
+
+/// Check if `b` is ASCII whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`, `0x0b`, `0x0c`).
+@inline
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8
+}
+
+/// Check if `s` is a valid classic Prometheus ASCII label name (`[a-zA-Z_][a-zA-Z0-9_]*`).
+pub fn is_valid_label(s: str) -> bool {
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    if n == 0u64 { return false }
+    if !is_alpha(bytes[0u64]) { return false }
+    for i in 1u64..n {
+        if !is_alnum(bytes[i]) { return false }
+    }
+    true
+}
+
+/// Check if `s` is a valid classic Prometheus ASCII metric name (`[a-zA-Z_:][a-zA-Z0-9_:]*`).
+pub fn is_valid_metric_name(s: str) -> bool {
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    if n == 0u64 { return false }
+    let first: u8 = bytes[0u64]
+    if !is_alpha(first) && first != ':' { return false }
+    for i in 1u64..n {
+        let b: u8 = bytes[i]
+        if !is_alnum(b) && b != ':' { return false }
+    }
+    true
+}
+
+/// Format an `f64` in canonical Prometheus style (`Inf`, `-Inf`, `NaN`, or compact shortest decimal).
+pub fn format_f64(val: f64) -> str {
+    if std.f64.is_nan(val) { return "NaN" }
+    if val == std.f64.INFINITY { return "Inf" }
+    if val == std.f64.NEG_INFINITY { return "-Inf" }
+    let out: str = ""
+    out.push_f64_shortest_compact(val)
+    out
+}
+
+/// Check whether two `f64` values are AST-equal (`NaN == NaN` is true).
+pub fn f64_ast_eq(a: f64, b: f64) -> bool {
+    if std.f64.is_nan(a) && std.f64.is_nan(b) { return true }
+    a == b
+}
+
+/// Decode a single ASCII hex digit into `0..15`.
+priv fn hex_val(b: u8) -> u32 fails { ParseError } {
+    if b >= '0' && b <= '9' { return (b - '0').to_u32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a' + 10u8).to_u32() }
+    if b >= 'A' && b <= 'F' { return (b - 'A' + 10u8).to_u32() }
+    fail .LexError { pos: 0u64, message: "invalid syntax" }
+}
+
+/// Encode a validated Unicode scalar into UTF-8 bytes inside `out`.
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) fails { ParseError } {
+    if cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+        fail .LexError { pos: 0u64, message: "invalid syntax" }
+    }
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Escape a string value for embedding inside a PromQL double-quoted literal.
+pub fn escape_string(s: str) -> str {
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b: u8 = bytes[i]
+        match b {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push_byte(b),
+        }
+    }
+    let res: str = out.to_str() catch { std.Malformed { at: _ } => s.clone() }
+    res
+}
+
+/// Unquote a PromQL string literal (`"..."`, `'...'`, or `` `...` ``).
+/// Supports Go/Prometheus escapes (`\a \b \f \n \r \t \v \\ \" \' \xHH \uHHHH \UHHHHHHHH \OOO`)
+/// and validates that the decoded byte sequence is valid UTF-8.
+pub fn unquote_string(s: str) -> str fails { ParseError } {
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    if n < 2u64 {
+        fail .LexError { pos: 0u64, message: "invalid syntax" }
+    }
+    let quote: u8 = bytes[0u64]
+    if quote != bytes[n - 1u64] {
+        fail .LexError { pos: 0u64, message: "invalid syntax" }
+    }
+    if quote == '`' {
+        for i in 1u64..(n - 1u64) {
+            if bytes[i] == '`' {
+                fail .LexError { pos: i, message: "invalid syntax" }
+            }
+        }
+        return s[1u64..(n - 1u64)].clone()
+    }
+    if quote != '"' && quote != '\'' {
+        fail .LexError { pos: 0u64, message: "invalid syntax" }
+    }
+
+    // Fast path: check for raw newline, unescaped outer quote, or backslash.
+    let has_escape: bool = false
+    for i in 1u64..(n - 1u64) {
+        let b: u8 = bytes[i]
+        if b == '\n' {
+            fail .LexError { pos: i, message: "invalid syntax" }
+        }
+        if b == '\\' {
+            has_escape = true
+        }
+    }
+    if !has_escape {
+        for i in 1u64..(n - 1u64) {
+            if bytes[i] == quote {
+                fail .LexError { pos: i, message: "invalid syntax" }
+            }
+        }
+        return s[1u64..(n - 1u64)].clone()
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n - 2u64)
+    let end: u64 = n - 1u64
+    let i: u64 = 1u64
+    while i < end {
+        let b: u8 = bytes[i]
+        if b == quote {
+            fail .LexError { pos: i, message: "invalid syntax" }
+        }
+        if b != '\\' {
+            out.push_byte(b)
+            i += 1u64
+        } else {
+            i += 1u64
+            if i >= end {
+                fail .LexError { pos: i, message: "invalid syntax" }
+            }
+            let esc: u8 = bytes[i]
+            i += 1u64
+            match esc {
+                'a' => out.push_byte(7u8),
+                'b' => out.push_byte(8u8),
+                'f' => out.push_byte(12u8),
+                'n' => out.push_byte('\n'),
+                'r' => out.push_byte('\r'),
+                't' => out.push_byte('\t'),
+                'v' => out.push_byte(11u8),
+                '\\' => out.push_byte('\\'),
+                '"' => {
+                    if quote != '"' { fail .LexError { pos: i, message: "invalid syntax" } }
+                    out.push_byte('"')
+                },
+                '\'' => {
+                    if quote != '\'' { fail .LexError { pos: i, message: "invalid syntax" } }
+                    out.push_byte('\'')
+                },
+                'x' => {
+                    if i + 2u64 > end { fail .LexError { pos: i, message: "invalid syntax" } }
+                    let h0: u32 = hex_val(bytes[i])?
+                    let h1: u32 = hex_val(bytes[i + 1u64])?
+                    out.push_byte(((h0 << 4u32) | h1).to_u8())
+                    i += 2u64
+                },
+                'u' => {
+                    if i + 4u64 > end { fail .LexError { pos: i, message: "invalid syntax" } }
+                    let v: u32 = 0u32
+                    for k in 0u64..4u64 {
+                        let d: u32 = hex_val(bytes[i + k])?
+                        v = (v << 4u32) | d
+                    }
+                    push_utf8_scalar(mut out, v)?
+                    i += 4u64
+                },
+                'U' => {
+                    if i + 8u64 > end { fail .LexError { pos: i, message: "invalid syntax" } }
+                    let v: u32 = 0u32
+                    for k in 0u64..8u64 {
+                        let d: u32 = hex_val(bytes[i + k])?
+                        v = (v << 4u32) | d
+                    }
+                    push_utf8_scalar(mut out, v)?
+                    i += 8u64
+                },
+                _ => {
+                    if esc >= '0' && esc <= '7' {
+                        if i + 2u64 > end { fail .LexError { pos: i, message: "invalid syntax" } }
+                        let d1: u8 = bytes[i]
+                        let d2: u8 = bytes[i + 1u64]
+                        if d1 < '0' || d1 > '7' || d2 < '0' || d2 > '7' {
+                            fail .LexError { pos: i, message: "invalid syntax" }
+                        }
+                        let v: u32 = ((esc - '0').to_u32() << 6u32)
+                            | ((d1 - '0').to_u32() << 3u32)
+                            | (d2 - '0').to_u32()
+                        if v > 255u32 {
+                            fail .LexError { pos: i, message: "invalid syntax" }
+                        }
+                        out.push_byte(v.to_u8())
+                        i += 2u64
+                    } else {
+                        fail .LexError { pos: i, message: "invalid syntax" }
+                    }
+                },
+            }
+        }
+    }
+
+    let decoded: str = out.to_str() catch {
+        std.Malformed { at } => fail .LexError { pos: at, message: "invalid syntax" }
+    }
+    decoded
+}
+
+/// Strip valid numeric underscores (`1_000`, `0x1F_FF`) while rejecting malformed placements.
+priv fn strip_num_underscores(bytes: [u8], start: u64, end: u64, is_hex: bool) -> str fails { ParseError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - start)
+    let prev_underscore: bool = false
+    let prev_was_digit: bool = false
+    for i in start..end {
+        let b: u8 = bytes[i]
+        if b == '_' {
+            if prev_underscore {
+                fail .NumberError { message: "consecutive underscores in number literal" }
+            }
+            if !prev_was_digit {
+                // Allow single underscore immediately after `0x`/`0X` prefix (Go/PromQL style)
+                let after_hex_prefix: bool = is_hex && i == start + 2u64
+                if !after_hex_prefix {
+                    fail .NumberError { message: "invalid underscore placement in number literal" }
+                }
+            }
+            if i + 1u64 >= end {
+                fail .NumberError { message: "trailing underscore in number literal" }
+            }
+            let next: u8 = bytes[i + 1u64]
+            let next_ok: bool = if is_hex { is_ascii_hexdigit(next) } else { is_ascii_digit(next) }
+            if !next_ok {
+                fail .NumberError { message: "invalid underscore placement in number literal" }
+            }
+            prev_underscore = true
+            prev_was_digit = false
+        } else {
+            prev_underscore = false
+            prev_was_digit = if is_hex { is_ascii_hexdigit(b) } else { is_ascii_digit(b) }
+            out.push_byte(b)
+        }
+    }
+    let clean: str = out.to_str() catch {
+        std.Malformed { at: _ } => fail .NumberError { message: "invalid UTF-8 in number literal" }
+    }
+    clean
+}
+
+/// Parse a PromQL numeric literal: decimal, float, scientific (`1e-5`), hex (`0x1F`),
+/// Go-style octal (`0755`, falling back to decimal if `8` or `9` is present),
+/// underscores (`1_000`), and case-insensitive `Inf`, `+Inf`, `-Inf`, `NaN`.
+pub fn parse_number(s: str) -> f64 fails { ParseError } {
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n && is_ascii_ws(raw[i]) { i += 1u64 }
+    let end: u64 = n
+    while end > i && is_ascii_ws(raw[end - 1u64]) { end -= 1u64 }
+    if i >= end {
+        fail .NumberError { message: "empty number literal" }
+    }
+
+    let neg: bool = false
+    if raw[i] == '-' {
+        neg = true
+        i += 1u64
+        while i < end && is_ascii_ws(raw[i]) { i += 1u64 }
+    } else if raw[i] == '+' {
+        i += 1u64
+        while i < end && is_ascii_ws(raw[i]) { i += 1u64 }
+    }
+    if i >= end {
+        fail .NumberError { message: "ParseFloatError. $s can't be parsed into f64" }
+    }
+
+    let rem: u64 = end - i
+    if rem == 3u64 {
+        let b0: u8 = raw[i] | 32u8
+        let b1: u8 = raw[i + 1u64] | 32u8
+        let b2: u8 = raw[i + 2u64] | 32u8
+        if b0 == 'i' && b1 == 'n' && b2 == 'f' {
+            return if neg { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+        }
+        if b0 == 'n' && b1 == 'a' && b2 == 'n' {
+            return std.f64.NAN
+        }
+    }
+
+    let is_hex: bool = rem >= 2u64 && raw[i] == '0' && (raw[i + 1u64] == 'x' || raw[i + 1u64] == 'X')
+    let clean: str = strip_num_underscores(raw, i, end, is_hex)?
+    let cb: [u8] = clean
+    let cn: u64 = cb.len()
+
+    if is_hex {
+        if cn <= 2u64 {
+            fail .NumberError { message: "ParseFloatError. $s can't be parsed into i64" }
+        }
+        // Reject decimal point or invalid chars in hex integer literal
+        let acc: u64 = 0u64
+        let overflowed: bool = false
+        for k in 2u64..cn {
+            let b: u8 = cb[k]
+            let d: u64 = if b >= '0' && b <= '9' {
+                (b - '0').to_u64()
+            } else if b >= 'a' && b <= 'f' {
+                (b - 'a' + 10u8).to_u64()
+            } else if b >= 'A' && b <= 'F' {
+                (b - 'A' + 10u8).to_u64()
+            } else {
+                fail .NumberError { message: "ParseFloatError. $s can't be parsed into i64" }
+            }
+            if acc > 0x0FFF_FFFF_FFFF_FFFFu64 {
+                overflowed = true
+            } else {
+                acc = (acc << 4u64) | d
+            }
+        }
+        if overflowed {
+            fail .NumberError { message: "ParseFloatError. $s can't be parsed into i64" }
+        }
+        // Match Go/upstream i64 hex semantics (signed max check for positive/negative)
+        let f: f64 = acc.to_f64()
+        return if neg { -f } else { f }
+    }
+
+    // Check Go-style octal: starts with '0', length > 1, no '.', no 'e'/'E', no '8', no '9'
+    if cn > 1u64 && cb[0u64] == '0' {
+        let has_dot_or_exp_or_89: bool = for k in 1u64..cn {
+            let b: u8 = cb[k]
+            if b == '.' || b == 'e' || b == 'E' || b == '8' || b == '9' {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_dot_or_exp_or_89 {
+            let acc: u64 = 0u64
+            for k in 1u64..cn {
+                let b: u8 = cb[k]
+                if b < '0' || b > '7' {
+                    fail .NumberError { message: "ParseFloatError. $s can't be parsed into i64" }
+                }
+                if acc > 0x1FFF_FFFF_FFFF_FFFFu64 {
+                    fail .NumberError { message: "ParseFloatError. $s can't be parsed into i64" }
+                }
+                acc = (acc << 3u64) | (b - '0').to_u64()
+            }
+            let f: f64 = acc.to_f64()
+            return if neg { -f } else { f }
+        }
+    }
+
+    // Standard decimal/float literal
+    let parsed: f64 = std.num.parse_f64(clean) catch {
+        std.Malformed { at: _ } => fail .NumberError { message: "ParseFloatError. $s can't be parsed into f64" }
+    }
+    if neg { -parsed } else { parsed }
+}
+
+/// Parse a Prometheus duration string (compound units `y w d h m s ms` in strict descending order,
+/// or a positive float representing seconds) into milliseconds `i64`.
+pub fn parse_duration(ds: str) -> i64 fails { ParseError } {
+    let bytes: [u8] = ds
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        fail .DurationError { message: "empty duration string" }
+    }
+    if ds == "0" {
+        fail .DurationError { message: "duration must be greater than 0" }
+    }
+
+    // Check if pure numeric seconds (no duration unit letter `y w d h m s`)
+    let has_unit_letter: bool = for i in 0u64..n {
+        let b: u8 = bytes[i]
+        if b == 'y' || b == 'w' || b == 'd' || b == 'h' || b == 'm' || b == 's' || (b >= 'a' && b <= 'z' && b != 'e') || (b >= 'A' && b <= 'Z' && b != 'E') {
+            break true
+        }
+    } else {
+        false
+    }
+
+    if !has_unit_letter {
+        // Float seconds duration (must be positive and finite)
+        if bytes[0u64] == '-' {
+            fail .DurationError { message: "not a valid duration string: $ds" }
+        }
+        let secs: f64 = parse_number(ds) catch {
+            ParseError.NumberError { message: _ } => fail .DurationError { message: "not a valid duration string: $ds" },
+            ParseError.LexError { pos: _, message: _ } => fail .DurationError { message: "not a valid duration string: $ds" },
+            ParseError.SyntaxError { pos: _, message: _ } => fail .DurationError { message: "not a valid duration string: $ds" },
+            ParseError.SemanticError { message: _ } => fail .DurationError { message: "not a valid duration string: $ds" },
+            ParseError.DurationError { message } => fail .DurationError { message },
+            ParseError.RegexError { pattern: _, message: _ } => fail .DurationError { message: "not a valid duration string: $ds" },
+            ParseError.DepthLimitExceeded { max_depth: _ } => fail .DurationError { message: "not a valid duration string: $ds" },
+        }
+        if !std.f64.is_finite(secs) || secs < 0.0 {
+            fail .DurationError { message: "not a valid duration string: $ds" }
+        }
+        if secs == 0.0 {
+            fail .DurationError { message: "duration must be greater than 0" }
+        }
+        let ms_f: f64 = std.f64.round(secs * 1000.0)
+        if ms_f > 9_000_000_000_000_000_000.0 {
+            fail .DurationError { message: "duration overflowed" }
+        }
+        let ms: i64 = ms_f.to_i64()
+        if ms <= 0i64 {
+            fail .DurationError { message: "duration must be greater than 0" }
+        }
+        return ms
+    }
+
+    // Compound duration: strictly descending units y(0) > w(1) > d(2) > h(3) > m(4) > s(5) > ms(6)
+    let i: u64 = 0u64
+    let prev_rank: i64 = -1i64
+    let total_ms: i64 = 0i64
+
+    while i < n {
+        if !is_ascii_digit(bytes[i]) {
+            fail .DurationError { message: "not a valid duration string: $ds" }
+        }
+        let val: i64 = 0i64
+        while i < n && is_ascii_digit(bytes[i]) {
+            let d: i64 = (bytes[i] - '0').to_i64()
+            let mul10: i64 = std.i64.checked_mul(val, 10i64) catch {
+                std.Overflow => fail .DurationError { message: "duration overflowed" }
+            }
+            val = std.i64.checked_add(mul10, d) catch {
+                std.Overflow => fail .DurationError { message: "duration overflowed" }
+            }
+            i += 1u64
+        }
+        if i >= n {
+            fail .DurationError { message: "not a valid duration string: $ds" }
+        }
+
+        let rank: i64 = 0i64
+        let mult: i64 = 0i64
+        let u0: u8 = bytes[i]
+        if u0 == 'm' && i + 1u64 < n && bytes[i + 1u64] == 's' {
+            rank = 6i64
+            mult = MS_MILLI
+            i += 2u64
+        } else if u0 == 'y' {
+            rank = 0i64
+            mult = MS_YEAR
+            i += 1u64
+        } else if u0 == 'w' {
+            rank = 1i64
+            mult = MS_WEEK
+            i += 1u64
+        } else if u0 == 'd' {
+            rank = 2i64
+            mult = MS_DAY
+            i += 1u64
+        } else if u0 == 'h' {
+            rank = 3i64
+            mult = MS_HOUR
+            i += 1u64
+        } else if u0 == 'm' {
+            rank = 4i64
+            mult = MS_MINUTE
+            i += 1u64
+        } else if u0 == 's' {
+            rank = 5i64
+            mult = MS_SECOND
+            i += 1u64
+        } else {
+            fail .DurationError { message: "not a valid duration string: $ds" }
+        }
+
+        if rank <= prev_rank {
+            fail .DurationError { message: "not a valid duration string: $ds" }
+        }
+        prev_rank = rank
+
+        let part: i64 = std.i64.checked_mul(val, mult) catch {
+            std.Overflow => fail .DurationError { message: "duration overflowed" }
+        }
+        total_ms = std.i64.checked_add(total_ms, part) catch {
+            std.Overflow => fail .DurationError { message: "duration overflowed" }
+        }
+    }
+
+    if total_ms <= 0i64 {
+        fail .DurationError { message: "duration must be greater than 0" }
+    }
+    total_ms
+}
+
+/// Format a duration in milliseconds using canonical Prometheus duration syntax.
+/// Emits `y` and `w` only when the remainder is zero (e.g., `14d` -> `2w`, `23d1h` stays `23d1h`).
+pub fn format_duration(ms_in: i64) -> str {
+    if ms_in == 0i64 { return "0s" }
+    let out: str = ""
+    let rem: u64 = if ms_in < 0i64 {
+        out.push("-")
+        std.i64.unsigned_abs(ms_in)
+    } else {
+        ms_in.to_u64()
+    }
+
+    let y_ms: u64 = MS_YEAR.to_u64()
+    let w_ms: u64 = MS_WEEK.to_u64()
+    let d_ms: u64 = MS_DAY.to_u64()
+    let h_ms: u64 = MS_HOUR.to_u64()
+    let m_ms: u64 = MS_MINUTE.to_u64()
+    let s_ms: u64 = MS_SECOND.to_u64()
+
+    if rem % y_ms == 0u64 && rem >= y_ms {
+        let v: u64 = rem / y_ms
+        std.text.push_u64(mut out, v)
+        out.push("y")
+        rem -= v * y_ms
+    }
+    if rem % w_ms == 0u64 && rem >= w_ms {
+        let v: u64 = rem / w_ms
+        std.text.push_u64(mut out, v)
+        out.push("w")
+        rem -= v * w_ms
+    }
+    if rem >= d_ms {
+        let v: u64 = rem / d_ms
+        std.text.push_u64(mut out, v)
+        out.push("d")
+        rem -= v * d_ms
+    }
+    if rem >= h_ms {
+        let v: u64 = rem / h_ms
+        std.text.push_u64(mut out, v)
+        out.push("h")
+        rem -= v * h_ms
+    }
+    if rem >= m_ms {
+        let v: u64 = rem / m_ms
+        std.text.push_u64(mut out, v)
+        out.push("m")
+        rem -= v * m_ms
+    }
+    if rem >= s_ms {
+        let v: u64 = rem / s_ms
+        std.text.push_u64(mut out, v)
+        out.push("s")
+        rem -= v * s_ms
+    }
+    if rem > 0u64 {
+        std.text.push_u64(mut out, rem)
+        out.push("ms")
+    }
+    out
+}
+
+/// Escape literal `{` characters that are not valid regex repetition bounds (Go RE2 compatibility).
+pub fn try_escape_for_repeat_re(re: str) -> str {
+    let bytes: [u8] = re
+    let n: u64 = bytes.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 4u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == '\\' {
+            out.push_byte(b)
+            i += 1u64
+            if i < n {
+                out.push_byte(bytes[i])
+                i += 1u64
+            }
+        } else if b == '{' {
+            // Check whether `{digits[,digits]}` follows
+            let j: u64 = i + 1u64
+            let comma_seen: bool = false
+            let digits_before: bool = false
+            let is_repeat: bool = false
+            while j < n {
+                let c: u8 = bytes[j]
+                if c == ',' {
+                    if comma_seen || !digits_before {
+                        break
+                    }
+                    comma_seen = true
+                    j += 1u64
+                } else if c == '}' {
+                    if digits_before {
+                        is_repeat = true
+                    }
+                    break
+                } else if is_ascii_digit(c) {
+                    if !comma_seen { digits_before = true }
+                    j += 1u64
+                } else {
+                    break
+                }
+            }
+            if !is_repeat {
+                out.push_byte('\\')
+            }
+            out.push_byte('{')
+            i += 1u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    let res: str = out.to_str() catch { std.Malformed { at: _ } => re.clone() }
+    res
+}
+
+/// Compile a PromQL regex pattern (fully anchored, with Go `{...}` literal fallback).
+pub fn compile_promql_regex(pattern: str) -> regex.Matcher fails { ParseError } {
+    let anchored: str = "^(?:$pattern)$"
+    let opts: regex.CompileOptions = regex.CompileOptions { budget: .Runtime }
+    let first: Result<regex.Matcher, regex.Refused> = try regex.Matcher.compile(anchored, opts)
+    match first {
+        .Ok(m) => m,
+        .Err(refused_err) => {
+            let escaped: str = try_escape_for_repeat_re(pattern)
+            let anchored2: str = "^(?:$escaped)$"
+            let m2: regex.Matcher = regex.Matcher.compile(anchored2, opts) catch {
+                regex.Refused { from: _, to: _, why } => {
+                    let _ = refused_err
+                    fail .RegexError { pattern: pattern.clone(), message: "illegal regex for $pattern: $why" }
+                }
+            }
+            m2
+        },
+    }
+}

@@ -1,0 +1,124 @@
+/// Canonical formatter, multi-line prettifier, and roundtrip tests (ported from promql-parser).
+namespace promql
+
+test "format produces canonical PromQL output across all expression kinds" {
+    let cases: Vec<(str, str)> = [
+        ("1", "1"),
+        ("- 1", "-1"),
+        ("+ 1", "1"),
+        ("Inf", "Inf"),
+        ("inf", "Inf"),
+        ("+Inf", "Inf"),
+        ("- Inf", "-Inf"),
+        (".5", "0.5"),
+        ("5.", "5"),
+        ("123.4567", "123.4567"),
+        ("5e-3", "0.005"),
+        ("5e3", "5000"),
+        ("0xc", "12"),
+        ("0755", "493"),
+        ("08", "8"),
+        ("+5.5e-3", "0.0055"),
+        ("-0755", "-493"),
+        ("NaN", "NaN"),
+        ("NAN", "NaN"),
+        ("- 1^2", "-1 ^ 2"),
+        ("+1 + -2 * 1", "1 + -2 * 1"),
+        ("1 + 2/(3*1)", "1 + 2 / (3 * 1)"),
+        ("foo*sum", "foo * sum"),
+        ("foo * on(test,blub) bar", "foo * on (test, blub) bar"),
+        ("up{job=\"hi\", instance=\"in\"} offset 5m @ 100", "up{instance=\"in\",job=\"hi\"} @ 100.000 offset 5m"),
+        ("up{job=\"hi\", instance=\"in\"}", "up{instance=\"in\",job=\"hi\"}"),
+        ("sum (up) by (job,instance)", "sum by (job, instance) (up)"),
+        ("foo / on(test,blub) group_left(bar) bar", "foo / on (test, blub) group_left (bar) bar"),
+        ("foo / on(test,blub) group_right(bar) bar", "foo / on (test, blub) group_right (bar) bar"),
+        ("foo{a=\"b\",foo!=\"bar\",test=~\"test\",bar!~\"baz\"}", "foo{a=\"b\",bar!~\"baz\",foo!=\"bar\",test=~\"test\"}"),
+        ("{__name__=~\"foo.+\",__name__=~\".*bar\"}", "{__name__=~\".*bar\",__name__=~\"foo.+\"}"),
+        ("test{a=\"b\"}[5y] OFFSET 3d", "test{a=\"b\"}[5y] offset 3d"),
+        ("{a=\"b\"}[5y] OFFSET 3d", "{a=\"b\"}[5y] offset 3d"),
+        ("sum(some_metric) without(and, by, avg, count, alert, annotations)", "sum without (and, by, avg, count, alert, annotations) (some_metric)"),
+        ("floor(some_metric{foo!=\"bar\"})", "floor(some_metric{foo!=\"bar\"})"),
+        ("rate(some_metric[5m])", "rate(some_metric[5m])"),
+        ("round(some_metric,5)", "round(some_metric, 5)"),
+        ("histogram_quantile(0.9,sum(rate(http_request_duration_seconds_bucket[10m])) by(job,le))", "histogram_quantile(0.9, sum by (job, le) (rate(http_request_duration_seconds_bucket[10m])))"),
+        ("min_over_time(rate(foo{bar=\"baz\"}[2s])[5m:])[4m:3s] @ 100", "min_over_time(rate(foo{bar=\"baz\"}[2s])[5m:])[4m:3s] @ 100.000"),
+        ("some_metric OFFSET 1m [10m:5s]", "some_metric offset 1m[10m:5s]"),
+        ("some_metric @123 [10m:5s]", "some_metric @ 123.000[10m:5s]"),
+        ("some_metric <= 1ms", "some_metric <= 0.001"),
+        ("sum by() (task:errors:rate10s{job=\"s\"})", "sum(task:errors:rate10s{job=\"s\"})"),
+        ("sum without() (task:errors:rate10s{job=\"s\"})", "sum without () (task:errors:rate10s{job=\"s\"})"),
+        ("a - on() c", "a - on () c"),
+        ("a - on(b) group_left c", "a - on (b) group_left () c"),
+        ("a - ignoring() c", "a - c"),
+        ("a + fill(-23) b", "a + fill (-23) b"),
+        ("a + fill_left(-23) b", "a + fill_left (-23) b"),
+        ("a + fill_right(42) b", "a + fill_right (42) b"),
+        ("a + fill_left(-23) fill_right(42) b", "a + fill_left (-23) fill_right (42) b"),
+        ("a + on(b) group_left fill(-23) c", "a + on (b) group_left () fill (-23) c"),
+        ("up > bool 0", "up > bool 0"),
+        ("a offset -7m", "a offset -7m"),
+        ("a[1m] @ start()", "a[1m] @ start()"),
+        ("a[1m] @ end()", "a[1m] @ end()"),
+        ("test{a=\"b\"}[5m] OFFSET 3600", "test{a=\"b\"}[5m] offset 1h"),
+        ("foo[4.18] @ 2.345", "foo[4s180ms] @ 2.345"),
+        ("foo[4.018] @ 2.345", "foo[4s18ms] @ 2.345"),
+        ("metric offset -50 @ 0", "metric @ 0.000 offset -50s"),
+        ("sum_over_time(metric{job=\"1\"}[100:1] offset 20 @ 100)", "sum_over_time(metric{job=\"1\"}[1m40s:1s] @ 100.000 offset 20s)"),
+        ("a{label1=\"1\" OR label2=\"2\"}", "a{label1=\"1\" or label2=\"2\"}"),
+        ("a{label1=\"1\", label2=\"2\" or label3=\"3\", label4=\"4\"}", "a{label1=\"1\", label2=\"2\" or label3=\"3\", label4=\"4\"}"),
+    ]
+
+    for c in cases {
+        let e: Expr = parse(c.0)?
+        let got: str = format(e)
+        if got != c.1 {
+            std.r#test.fail_msg("format('${c.0}'): expected '${c.1}', got '$got'")
+        }
+        // Verify exact roundtrip parse(format(e)) == e
+        let reparsed: Expr = parse(got)?
+        assert format(reparsed) == got
+    }
+}
+
+test "prettify formats aggregates, binaries, calls, parens, unaries, and Grafana mixins" {
+    // Aggregates with width=10
+    assert prettify_with_width(parse("sum(foo)")?, 10u64) == "sum(foo)"
+    assert prettify_with_width(parse("sum by(job,foo) (task:errors:rate10s{job=\"s\"})")?, 10u64)
+        == "sum by (job, foo) (\n  task:errors:rate10s{job=\"s\"}\n)"
+    assert prettify_with_width(parse("topk(10, ask:errors:rate10s{job=\"s\"})")?, 10u64)
+        == "topk(\n  10,\n  ask:errors:rate10s{job=\"s\"}\n)"
+    assert prettify_with_width(parse("sum by(job,foo) (sum by(job,foo) (task:errors:rate10s{job=\"s\"}))")?, 10u64)
+        == "sum by (job, foo) (\n  sum by (job, foo) (\n    task:errors:rate10s{job=\"s\"}\n  )\n)"
+
+    // Binary expressions with width=10
+    assert prettify_with_width(parse("a+b")?, 10u64) == "a + b"
+    assert prettify_with_width(parse("a == bool 1")?, 10u64) == "  a\n== bool\n  1"
+    assert prettify_with_width(parse("foo_1 + foo_2 + foo_3")?, 10u64) == "    foo_1\n  +\n    foo_2\n+\n  foo_3"
+    assert prettify_with_width(parse("foo + baar + foo_3")?, 10u64) == "  foo + baar\n+\n  foo_3"
+
+    // Calls and subqueries with width=10
+    assert prettify_with_width(parse("histogram_quantile(0.9, rate(foo[1m]))")?, 10u64)
+        == "histogram_quantile(\n  0.9,\n  rate(\n    foo[1m]\n  )\n)"
+    assert prettify_with_width(parse("max_over_time(rate(demo_api_request_duration_seconds_count[1m])[1m:] @ start() offset 1m)")?, 10u64)
+        == "max_over_time(\n  rate(\n    demo_api_request_duration_seconds_count[1m]\n  )[1m:] @ start() offset 1m\n)"
+
+    // Parens and unaries with width=10
+    assert prettify_with_width(parse("(foo)")?, 10u64) == "(foo)"
+    assert prettify_with_width(parse("(_foo_long_)")?, 10u64) == "(\n  _foo_long_\n)"
+    assert prettify_with_width(parse("-vector_selector")?, 10u64) == "-vector_selector"
+    assert prettify_with_width(parse("(-vector_selector)")?, 10u64) == "(\n  -vector_selector\n)"
+    assert prettify_with_width(parse("-histogram_quantile(0.9, -rate(foo[1m] @ start()))")?, 10u64)
+        == "-histogram_quantile(\n  0.9,\n  -rate(\n    foo[1m] @ start()\n  )\n)"
+
+    // Real-world Grafana mixin alert expression roundtrips identically through prettify
+    let mixin: str = "(count by (job) (changes(process_start_time_seconds{job=\"alertmanager\"}[10m]) > 4) / count by (job) (up{job=\"alertmanager\"})) >= 0.5"
+    let e: Expr = parse(mixin)?
+    let pretty: str = prettify_with_width(e, 10u64)
+    let expected_mixin: str = "  (\n      count by (job) (\n          changes(\n            process_start_time_seconds{job=\"alertmanager\"}[10m]\n          )\n        >\n          4\n      )\n    /\n      count by (job) (\n        up{job=\"alertmanager\"}\n      )\n  )\n>=\n  0.5"
+    assert pretty == expected_mixin
+    assert parse(pretty)? == e
+
+    // Default prettify (width 100) keeps selectors on a single line even when long
+    let long_sel: str = "matrix_selector{fooooooooooooooooo=\"barrrrrrrrrrrrrrrrrrr\",barrrrrrrrrrrrrrrrrrr=\"fooooooooooooooooo\",process_name=\"alertmanager\"}[1y2w3d]"
+    assert prettify(parse(long_sel)?) == "matrix_selector{barrrrrrrrrrrrrrrrrrr=\"fooooooooooooooooo\",fooooooooooooooooo=\"barrrrrrrrrrrrrrrrrrr\",process_name=\"alertmanager\"}[382d]"
+}

@@ -1,0 +1,296 @@
+/// PromQL token kinds, zero-copy token spans, and case-insensitive keyword matching.
+namespace promql
+
+/// All lexical token kinds recognized by the PromQL 2.x/3.x lexer.
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    // Structural & punctuation
+    Eof,
+    Comma,
+    Colon,
+    LeftParen,
+    RightParen,
+    LeftBrace,
+    RightBrace,
+    LeftBracket,
+    RightBracket,
+    At,
+    Assign,
+
+    // Literals & identifiers
+    Number,
+    Duration,
+    String,
+    Identifier,
+    MetricIdentifier,
+
+    // Label match operators (inside `{...}`)
+    EqlRegex,
+    NeqRegex,
+
+    // Binary operators
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Pow,
+    Atan2,
+    Eqlc,
+    Neq,
+    Lte,
+    Lss,
+    Gte,
+    Gtr,
+    Land,
+    Lor,
+    Lunless,
+
+    // Aggregators (14 Prometheus aggregation operators)
+    Avg,
+    Bottomk,
+    Count,
+    CountValues,
+    Group,
+    Max,
+    Min,
+    Quantile,
+    Stddev,
+    Stdvar,
+    Sum,
+    Topk,
+    Limitk,
+    LimitRatio,
+
+    // Modifiers & keywords
+    Bool,
+    By,
+    Without,
+    On,
+    Ignoring,
+    GroupLeft,
+    GroupRight,
+    Offset,
+    Fill,
+    FillLeft,
+    FillRight,
+    Smoothed,
+    Anchored,
+
+    // Preprocessors (`@ start()`, `@ end()`, or `start()`/`end()` calls)
+    Start,
+    End,
+}
+
+/// Zero-copy token referencing a byte span `[start, end)` inside the input `str`.
+@derive(Copy, Eq, Show)
+pub struct Token {
+    pub kind: TokenKind,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Return the source slice of `tok` within `input`.
+pub fn token_slice(input: str, tok: Token) -> view str {
+    input[tok.start..tok.end]
+}
+
+/// Return an owned copy of the source text of `tok` within `input`.
+pub fn token_text(input: str, tok: Token) -> str {
+    let s: str = input[tok.start..tok.end]
+    s.clone()
+}
+
+/// Return the canonical PromQL display text for a `TokenKind`.
+pub fn TokenKind.display(k: TokenKind) -> str {
+    match k {
+        .Eof => "<eof>",
+        .Comma => ",",
+        .Colon => ":",
+        .LeftParen => "(",
+        .RightParen => ")",
+        .LeftBrace => "{",
+        .RightBrace => "}",
+        .LeftBracket => "[",
+        .RightBracket => "]",
+        .At => "@",
+        .Assign => "=",
+        .Number => "{Num}",
+        .Duration => "[du]",
+        .String => "{Str}",
+        .Identifier => "{ID}",
+        .MetricIdentifier => "{Metric_ID}",
+        .EqlRegex => "=~",
+        .NeqRegex => "!~",
+        .Add => "+",
+        .Sub => "-",
+        .Mul => "*",
+        .Div => "/",
+        .Mod => "%",
+        .Pow => "^",
+        .Atan2 => "atan2",
+        .Eqlc => "==",
+        .Neq => "!=",
+        .Lte => "<=",
+        .Lss => "<",
+        .Gte => ">=",
+        .Gtr => ">",
+        .Land => "and",
+        .Lor => "or",
+        .Lunless => "unless",
+        .Avg => "avg",
+        .Bottomk => "bottomk",
+        .Count => "count",
+        .CountValues => "count_values",
+        .Group => "group",
+        .Max => "max",
+        .Min => "min",
+        .Quantile => "quantile",
+        .Stddev => "stddev",
+        .Stdvar => "stdvar",
+        .Sum => "sum",
+        .Topk => "topk",
+        .Limitk => "limitk",
+        .LimitRatio => "limit_ratio",
+        .Bool => "bool",
+        .By => "by",
+        .Without => "without",
+        .On => "on",
+        .Ignoring => "ignoring",
+        .GroupLeft => "group_left",
+        .GroupRight => "group_right",
+        .Offset => "offset",
+        .Fill => "fill",
+        .FillLeft => "fill_left",
+        .FillRight => "fill_right",
+        .Smoothed => "smoothed",
+        .Anchored => "anchored",
+        .Start => "start",
+        .End => "end",
+    }
+}
+
+/// Whether `k` is one of the 14 PromQL aggregation operators.
+pub fn TokenKind.is_aggregator(k: TokenKind) -> bool {
+    k is .Avg | .Bottomk | .Count | .CountValues | .Group | .Max | .Min | .Quantile | .Stddev | .Stdvar | .Sum | .Topk | .Limitk | .LimitRatio
+}
+
+/// Whether `k` is an aggregation operator taking a leading parameter argument.
+pub fn TokenKind.is_aggregator_with_param(k: TokenKind) -> bool {
+    k is .Topk | .Bottomk | .CountValues | .Quantile | .Limitk | .LimitRatio
+}
+
+/// Whether `k` is a comparison binary operator.
+pub fn TokenKind.is_comparison_op(k: TokenKind) -> bool {
+    k is .Eqlc | .Neq | .Lte | .Lss | .Gte | .Gtr
+}
+
+/// Whether `k` is a logical/set binary operator (`and`, `or`, `unless`).
+pub fn TokenKind.is_set_op(k: TokenKind) -> bool {
+    k is .Land | .Lor | .Lunless
+}
+
+/// Whether `k` is any binary expression operator.
+pub fn TokenKind.is_binary_op(k: TokenKind) -> bool {
+    k is .Add | .Sub | .Mul | .Div | .Mod | .Pow | .Atan2 | .Eqlc | .Neq | .Lte | .Lss | .Gte | .Gtr | .Land | .Lor | .Lunless
+}
+
+/// Whether `k` is a keyword that can legally appear as an unquoted metric name.
+pub fn TokenKind.is_metric_ident_keyword(k: TokenKind) -> bool {
+    k.is_aggregator()
+        || (k is .By | .Without | .Offset | .Land | .Lor | .Lunless | .Fill | .FillLeft | .FillRight | .Start | .End | .Smoothed | .Anchored)
+}
+
+/// Whether `k` is a keyword that can legally appear as an unquoted label name inside grouping clauses.
+pub fn TokenKind.is_maybe_label_keyword(k: TokenKind) -> bool {
+    k.is_metric_ident_keyword()
+        || (k is .Bool | .GroupLeft | .GroupRight | .Ignoring | .On | .Atan2)
+}
+
+/// Fast ASCII case-insensitive equality against a lowercase literal slice (zero allocation).
+@inline
+priv fn eq_ascii_ci(bytes: [u8], start: u64, target: [u8]) -> bool {
+    let n: u64 = target.len()
+    for i in 0..n {
+        let b: u8 = bytes[start + i]
+        let lo: u8 = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if lo != target[i] { return false }
+    }
+    true
+}
+
+/// Look up a PromQL keyword from raw bytes `[start, end)` case-insensitively without allocation.
+pub fn lookup_keyword(bytes: [u8], start: u64, end: u64) -> Option<TokenKind> {
+    let n: u64 = end - start
+    match n {
+        2u64 => {
+            if eq_ascii_ci(bytes, start, "or") { return .Some(.Lor) }
+            if eq_ascii_ci(bytes, start, "by") { return .Some(.By) }
+            if eq_ascii_ci(bytes, start, "on") { return .Some(.On) }
+            .None
+        },
+        3u64 => {
+            if eq_ascii_ci(bytes, start, "and") { return .Some(.Land) }
+            if eq_ascii_ci(bytes, start, "sum") { return .Some(.Sum) }
+            if eq_ascii_ci(bytes, start, "avg") { return .Some(.Avg) }
+            if eq_ascii_ci(bytes, start, "min") { return .Some(.Min) }
+            if eq_ascii_ci(bytes, start, "max") { return .Some(.Max) }
+            if eq_ascii_ci(bytes, start, "end") { return .Some(.End) }
+            if eq_ascii_ci(bytes, start, "inf") { return .Some(.Number) }
+            if eq_ascii_ci(bytes, start, "nan") { return .Some(.Number) }
+            .None
+        },
+        4u64 => {
+            if eq_ascii_ci(bytes, start, "bool") { return .Some(.Bool) }
+            if eq_ascii_ci(bytes, start, "topk") { return .Some(.Topk) }
+            if eq_ascii_ci(bytes, start, "fill") { return .Some(.Fill) }
+            .None
+        },
+        5u64 => {
+            if eq_ascii_ci(bytes, start, "atan2") { return .Some(.Atan2) }
+            if eq_ascii_ci(bytes, start, "count") { return .Some(.Count) }
+            if eq_ascii_ci(bytes, start, "group") { return .Some(.Group) }
+            if eq_ascii_ci(bytes, start, "start") { return .Some(.Start) }
+            .None
+        },
+        6u64 => {
+            if eq_ascii_ci(bytes, start, "unless") { return .Some(.Lunless) }
+            if eq_ascii_ci(bytes, start, "offset") { return .Some(.Offset) }
+            if eq_ascii_ci(bytes, start, "stddev") { return .Some(.Stddev) }
+            if eq_ascii_ci(bytes, start, "stdvar") { return .Some(.Stdvar) }
+            if eq_ascii_ci(bytes, start, "limitk") { return .Some(.Limitk) }
+            .None
+        },
+        7u64 => {
+            if eq_ascii_ci(bytes, start, "bottomk") { return .Some(.Bottomk) }
+            if eq_ascii_ci(bytes, start, "without") { return .Some(.Without) }
+            .None
+        },
+        8u64 => {
+            if eq_ascii_ci(bytes, start, "quantile") { return .Some(.Quantile) }
+            if eq_ascii_ci(bytes, start, "ignoring") { return .Some(.Ignoring) }
+            if eq_ascii_ci(bytes, start, "smoothed") { return .Some(.Smoothed) }
+            if eq_ascii_ci(bytes, start, "anchored") { return .Some(.Anchored) }
+            .None
+        },
+        9u64 => {
+            if eq_ascii_ci(bytes, start, "fill_left") { return .Some(.FillLeft) }
+            .None
+        },
+        10u64 => {
+            if eq_ascii_ci(bytes, start, "group_left") { return .Some(.GroupLeft) }
+            if eq_ascii_ci(bytes, start, "fill_right") { return .Some(.FillRight) }
+            .None
+        },
+        11u64 => {
+            if eq_ascii_ci(bytes, start, "group_right") { return .Some(.GroupRight) }
+            if eq_ascii_ci(bytes, start, "limit_ratio") { return .Some(.LimitRatio) }
+            .None
+        },
+        12u64 => {
+            if eq_ascii_ci(bytes, start, "count_values") { return .Some(.CountValues) }
+            .None
+        },
+        _ => .None,
+    }
+}

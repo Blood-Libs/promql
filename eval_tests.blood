@@ -1,0 +1,375 @@
+/// Comprehensive tests for the in-memory instant PromQL evaluator (`eval_instant`).
+namespace promql
+
+priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn make_demo_store() -> InMemoryStore {
+    let store: InMemoryStore = InMemoryStore.new()
+
+    // HTTP request counter series across 3 instances / 2 jobs (timestamps in ms: 0s..300s)
+    store.add_metric("http_requests_total", [("job", "api"), ("instance", "a"), ("code", "200")], [
+        (60_000i64, 100.0), (120_000i64, 160.0), (180_000i64, 220.0), (240_000i64, 280.0), (300_000i64, 340.0),
+    ])
+    store.add_metric("http_requests_total", [("job", "api"), ("instance", "b"), ("code", "200")], [
+        (60_000i64, 50.0), (120_000i64, 80.0), (180_000i64, 110.0), (240_000i64, 140.0), (300_000i64, 170.0),
+    ])
+    store.add_metric("http_requests_total", [("job", "api"), ("instance", "a"), ("code", "500")], [
+        (60_000i64, 10.0), (120_000i64, 12.0), (180_000i64, 14.0), (240_000i64, 16.0), (300_000i64, 18.0),
+    ])
+    store.add_metric("http_requests_total", [("job", "web"), ("instance", "c"), ("code", "200")], [
+        (60_000i64, 10.0), (120_000i64, 20.0), (180_000i64, 5.0), (240_000i64, 15.0), (300_000i64, 25.0),
+    ])
+
+    // Node info / metadata series for `group_left` joins
+    store.add_metric("node_info", [("instance", "a"), ("region", "us-east")], [(300_000i64, 1.0)])
+    store.add_metric("node_info", [("instance", "b"), ("region", "eu-west")], [(300_000i64, 1.0)])
+
+    // Gauge series for math/over_time/delta
+    store.add_metric("temp_c", [("host", "h1")], [
+        (0i64, -10.5), (60_000i64, 0.0), (120_000i64, 10.0), (180_000i64, 20.0), (240_000i64, 20.0), (300_000i64, 30.5),
+    ])
+    store.add_metric("temp_c", [("host", "h2")], [
+        (60_000i64, 4.0), (120_000i64, 9.0), (180_000i64, 16.0), (240_000i64, 25.0), (300_000i64, 36.0),
+    ])
+
+    store
+}
+
+test "eval scalar arithmetic, precedence, modulo, power, atan2, and bool comparisons" {
+    let store: InMemoryStore = InMemoryStore.new()
+    assert eval_instant_query("1 + 2 * 3", store, 0i64)? == .Scalar(7.0)
+    assert eval_instant_query("-2^2", store, 0i64)? == .Scalar(-4.0)
+    assert eval_instant_query("2^3^2", store, 0i64)? == .Scalar(512.0)
+    assert eval_instant_query("10 % 3", store, 0i64)? == .Scalar(1.0)
+    assert eval_instant_query("1 / 0", store, 0i64)? == .Scalar(std.f64.INFINITY)
+    assert eval_instant_query("5 > bool 3", store, 0i64)? == .Scalar(1.0)
+    assert eval_instant_query("5 < bool 3", store, 0i64)? == .Scalar(0.0)
+    assert eval_instant_query("1 == bool 1", store, 0i64)? == .Scalar(1.0)
+    assert eval_instant_query("min_of(10, 4)", store, 0i64)? == .Scalar(4.0)
+    assert eval_instant_query("max_of(10, 4)", store, 0i64)? == .Scalar(10.0)
+    assert eval_instant_query("time()", store, 1_700_000_000_000i64)? == .Scalar(1_700_000_000.0)
+    match eval_instant_query("pi()", store, 0i64)? {
+        .Scalar(v) => assert approx_eq(v, std.f64.PI, 1e-12),
+        _ => std.r#test.fail_msg("expected Scalar"),
+    }
+    match eval_instant_query("1 atan2 1", store, 0i64)? {
+        .Scalar(v) => assert approx_eq(v, std.f64.PI / 4.0, 1e-12),
+        _ => std.r#test.fail_msg("expected Scalar"),
+    }
+}
+
+test "eval selectors with =, !=, =~, !~, OR matchers, offset, and @ modifiers" {
+    let store: InMemoryStore = make_demo_store()
+
+    // Exact match
+    match eval_instant_query("http_requests_total{job=\"api\", code=\"200\"}", store, 300_000i64)? {
+        .Vector(v) => assert v.len() == 2u64,
+        _ => std.r#test.fail_msg("expected Vector"),
+    }
+
+    // Regex match `=~` and negated regex `!~`
+    match eval_instant_query("http_requests_total{instance=~\"a|b\", code!~\"5..\"}", store, 300_000i64)? {
+        .Vector(v) => assert v.len() == 2u64,
+        _ => std.r#test.fail_msg("expected Vector"),
+    }
+
+    // OR matcher inside `{...}`
+    match eval_instant_query("http_requests_total{code=\"500\" or job=\"web\"}", store, 300_000i64)? {
+        .Vector(v) => assert v.len() == 2u64,
+        _ => std.r#test.fail_msg("expected Vector"),
+    }
+
+    // `offset 2m` at t=300s reads t=180s (value 220 for instance="a", code="200")
+    match eval_instant_query("http_requests_total{instance=\"a\", code=\"200\"} offset 2m", store, 300_000i64)? {
+        .Vector(v) => {
+            assert v.len() == 1u64
+            assert v[0u64].value == 220.0
+        },
+        _ => std.r#test.fail_msg("expected Vector"),
+    }
+
+    // `@ 120` reads exact timestamp 120s (value 160)
+    match eval_instant_query("http_requests_total{instance=\"a\", code=\"200\"} @ 120", store, 300_000i64)? {
+        .Vector(v) => {
+            assert v.len() == 1u64
+            assert v[0u64].value == 160.0
+        },
+        _ => std.r#test.fail_msg("expected Vector"),
+    }
+
+    // Lookback staleness: at t=1_000_000 (700s after last sample at 300s), 5m lookback returns empty
+    match eval_instant_query("http_requests_total", store, 1_000_000i64)? {
+        .Vector(v) => assert v.is_empty(),
+        _ => std.r#test.fail_msg("expected Vector"),
+    }
+}
+
+test "eval vector binary ops: scalar filter, bool, on/ignoring, group_left, fill, and/or/unless" {
+    let store: InMemoryStore = make_demo_store()
+
+    // Vector > scalar filter
+    match eval_instant_query("http_requests_total{job=\"api\"} > 100", store, 300_000i64)? {
+        .Vector(v) => assert v.len() == 2u64,
+        _ => std.r#test.fail_msg("expected Vector"),
+    }
+
+    // Vector > bool scalar
+    match eval_instant_query("http_requests_total{instance=\"a\", code=\"500\"} > bool 100", store, 300_000i64)? {
+        .Vector(v) => {
+            assert v.len() == 1u64
+            assert v[0u64].value == 0.0
+        },
+        _ => std.r#test.fail_msg("expected Vector"),
+    }
+
+    // `on(instance) group_left(region)` enrichment join
+    match eval_instant_query("http_requests_total{job=\"api\"} * on(instance) group_left(region) node_info", store, 300_000i64)? {
+        .Vector(v) => {
+            assert v.len() == 3u64
+            for item in v {
+                let inst: str = label_get(item.labels.view_of(), "instance")
+                let reg: str = label_get(item.labels.view_of(), "region")
+                if inst == "a" { assert reg == "us-east" }
+                if inst == "b" { assert reg == "eu-west" }
+            }
+        },
+        _ => std.r#test.fail_msg("expected Vector"),
+    }
+
+    // `fill_right(0)` fills unmatched series on the right
+    match eval_instant_query("http_requests_total{code=\"200\"} + on(instance) fill_right(1000) node_info", store, 300_000i64)? {
+        .Vector(v) => {
+            // a: 340+1=341, b: 170+1=171, c (unmatched in node_info): 25+1000=1025
+            assert v.len() == 3u64
+            let sum_v: f64 = 0.0
+            for item in v { sum_v += item.value }
+            assert sum_v == 1537.0
+        },
+        _ => std.r#test.fail_msg("expected Vector"),
+    }
+
+    // Set operators: `and`, `unless`, `or`
+    match eval_instant_query("http_requests_total{code=\"200\"} unless on(instance) node_info", store, 300_000i64)? {
+        .Vector(v) => {
+            assert v.len() == 1u64
+            assert label_get(v[0u64].labels.view_of(), "instance") == "c"
+        },
+        _ => std.r#test.fail_msg("expected Vector"),
+    }
+    match eval_instant_query("http_requests_total{code=\"200\"} and on(instance) node_info", store, 300_000i64)? {
+        .Vector(v) => assert v.len() == 2u64,
+        _ => std.r#test.fail_msg("expected Vector"),
+    }
+}
+
+test "eval all aggregations: sum, avg, min, max, count, group, stddev, stdvar, topk, bottomk, quantile, count_values" {
+    let store: InMemoryStore = make_demo_store()
+
+    // Global `sum` at t=300s: 340 + 170 + 18 + 25 = 553
+    match eval_instant_query("sum(http_requests_total)", store, 300_000i64)? {
+        .Vector(v) => {
+            assert v.len() == 1u64
+            assert v[0u64].value == 553.0
+        },
+        _ => std.r#test.fail_msg("expected Vector"),
+    }
+
+    // `sum by (job)`: api=528, web=25
+    match eval_instant_query("sum by (job) (http_requests_total)", store, 300_000i64)? {
+        .Vector(v) => {
+            assert v.len() == 2u64
+            for item in v {
+                let job: str = label_get(item.labels.view_of(), "job")
+                if job == "api" { assert item.value == 528.0 }
+                if job == "web" { assert item.value == 25.0 }
+            }
+        },
+        _ => std.r#test.fail_msg("expected Vector"),
+    }
+
+    // `avg`, `min`, `max`, `count`, `group`
+    assert eval_instant_query("scalar(avg(http_requests_total{code=\"200\"}))", store, 300_000i64)? == .Scalar((340.0 + 170.0 + 25.0) / 3.0)
+    assert eval_instant_query("scalar(min(http_requests_total))", store, 300_000i64)? == .Scalar(18.0)
+    assert eval_instant_query("scalar(max(http_requests_total))", store, 300_000i64)? == .Scalar(340.0)
+    assert eval_instant_query("scalar(count(http_requests_total))", store, 300_000i64)? == .Scalar(4.0)
+    assert eval_instant_query("scalar(group(http_requests_total))", store, 300_000i64)? == .Scalar(1.0)
+
+    // `topk(2, ...)` and `bottomk(2, ...)`
+    match eval_instant_query("topk(2, http_requests_total)", store, 300_000i64)? {
+        .Vector(v) => {
+            assert v.len() == 2u64
+            assert v[0u64].value == 340.0
+            assert v[1u64].value == 170.0
+        },
+        _ => std.r#test.fail_msg("expected Vector"),
+    }
+    match eval_instant_query("bottomk(2, http_requests_total)", store, 300_000i64)? {
+        .Vector(v) => {
+            assert v.len() == 2u64
+            assert v[0u64].value == 18.0
+            assert v[1u64].value == 25.0
+        },
+        _ => std.r#test.fail_msg("expected Vector"),
+    }
+
+    // `quantile(0.5, ...)` on [18, 25, 170, 340] -> rank=1.5 -> (25+170)/2 = 97.5
+    assert eval_instant_query("scalar(quantile(0.5, http_requests_total))", store, 300_000i64)? == .Scalar(97.5)
+
+    // `stddev` and `stdvar` on [20, 40] -> mean=30, var=100, stddev=10
+    let s2: InMemoryStore = InMemoryStore.new()
+    s2.add_metric("m", [("k", "1")], [(1000i64, 20.0)])
+    s2.add_metric("m", [("k", "2")], [(1000i64, 40.0)])
+    assert eval_instant_query("scalar(stdvar(m))", s2, 1000i64)? == .Scalar(100.0)
+    assert eval_instant_query("scalar(stddev(m))", s2, 1000i64)? == .Scalar(10.0)
+
+    // `count_values`
+    let s3: InMemoryStore = InMemoryStore.new()
+    s3.add_metric("status", [("i", "1")], [(1000i64, 200.0)])
+    s3.add_metric("status", [("i", "2")], [(1000i64, 200.0)])
+    s3.add_metric("status", [("i", "3")], [(1000i64, 500.0)])
+    match eval_instant_query("count_values(\"code\", status)", s3, 1000i64)? {
+        .Vector(v) => {
+            assert v.len() == 2u64
+            for item in v {
+                let code: str = label_get(item.labels.view_of(), "code")
+                if code == "200" { assert item.value == 2.0 }
+                if code == "500" { assert item.value == 1.0 }
+            }
+        },
+        _ => std.r#test.fail_msg("expected Vector"),
+    }
+}
+
+test "eval rate (with counter reset), irate, increase, delta, changes, resets, and *_over_time" {
+    let store: InMemoryStore = make_demo_store()
+
+    // Steady counter: instance="a", code="200": 100 -> 160 -> 220 -> 280 -> 340 over [60s, 300s] (4m = 240s, +1 req/s!)
+    match eval_instant_query("rate(http_requests_total{instance=\"a\", code=\"200\"}[4m])", store, 300_000i64)? {
+        .Vector(v) => {
+            assert v.len() == 1u64
+            assert approx_eq(v[0u64].value, 1.0, 1e-9)
+        },
+        _ => std.r#test.fail_msg("expected Vector"),
+    }
+
+    // `increase` over [4m] == 240
+    match eval_instant_query("increase(http_requests_total{instance=\"a\", code=\"200\"}[4m])", store, 300_000i64)? {
+        .Vector(v) => {
+            assert v.len() == 1u64
+            assert approx_eq(v[0u64].value, 240.0, 1e-9)
+        },
+        _ => std.r#test.fail_msg("expected Vector"),
+    }
+
+    // Counter reset handling: job="web": 10 -> 20 -> 5 (reset! +20) -> 15 -> 25 over 240s => total delta = (25-10)+20 = 35
+    match eval_instant_query("increase(http_requests_total{job=\"web\"}[4m])", store, 300_000i64)? {
+        .Vector(v) => {
+            assert v.len() == 1u64
+            assert approx_eq(v[0u64].value, 35.0, 1e-9)
+        },
+        _ => std.r#test.fail_msg("expected Vector"),
+    }
+    assert eval_instant_query("scalar(resets(http_requests_total{job=\"web\"}[4m]))", store, 300_000i64)? == .Scalar(1.0)
+    assert eval_instant_query("scalar(changes(temp_c{host=\"h1\"}[5m]))", store, 300_000i64)? == .Scalar(4.0)
+
+    // `irate` on instance="b": last two points (240s: 140, 300s: 170) => 30 / 60 = 0.5 req/s
+    match eval_instant_query("irate(http_requests_total{instance=\"b\"}[4m])", store, 300_000i64)? {
+        .Vector(v) => {
+            assert v.len() == 1u64
+            assert approx_eq(v[0u64].value, 0.5, 1e-9)
+        },
+        _ => std.r#test.fail_msg("expected Vector"),
+    }
+
+    // `delta` and `idelta` on temp_c{host="h1"}: [0s:-10.5 .. 300s:30.5] => delta=41.0, idelta=30.5-20=10.5
+    assert eval_instant_query("scalar(delta(temp_c{host=\"h1\"}[5m]))", store, 300_000i64)? == .Scalar(41.0)
+    assert eval_instant_query("scalar(idelta(temp_c{host=\"h1\"}[5m]))", store, 300_000i64)? == .Scalar(10.5)
+
+    // `*_over_time` on temp_c{host="h2"}: [4, 9, 16, 25, 36] over [4m]
+    assert eval_instant_query("scalar(sum_over_time(temp_c{host=\"h2\"}[4m]))", store, 300_000i64)? == .Scalar(90.0)
+    assert eval_instant_query("scalar(avg_over_time(temp_c{host=\"h2\"}[4m]))", store, 300_000i64)? == .Scalar(18.0)
+    assert eval_instant_query("scalar(min_over_time(temp_c{host=\"h2\"}[4m]))", store, 300_000i64)? == .Scalar(4.0)
+    assert eval_instant_query("scalar(max_over_time(temp_c{host=\"h2\"}[4m]))", store, 300_000i64)? == .Scalar(36.0)
+    assert eval_instant_query("scalar(count_over_time(temp_c{host=\"h2\"}[4m]))", store, 300_000i64)? == .Scalar(5.0)
+    assert eval_instant_query("scalar(first_over_time(temp_c{host=\"h2\"}[4m]))", store, 300_000i64)? == .Scalar(4.0)
+    assert eval_instant_query("scalar(last_over_time(temp_c{host=\"h2\"}[4m]))", store, 300_000i64)? == .Scalar(36.0)
+    assert eval_instant_query("scalar(quantile_over_time(0.5, temp_c{host=\"h2\"}[4m]))", store, 300_000i64)? == .Scalar(16.0)
+}
+
+test "eval math functions, vector/scalar/absent, label_join/label_replace, histogram_quantile, and subqueries" {
+    let store: InMemoryStore = make_demo_store()
+
+    // Math functions
+    assert eval_instant_query("scalar(abs(vector(-7.5)))", store, 300_000i64)? == .Scalar(7.5)
+    assert eval_instant_query("scalar(ceil(vector(2.1)))", store, 300_000i64)? == .Scalar(3.0)
+    assert eval_instant_query("scalar(floor(vector(2.9)))", store, 300_000i64)? == .Scalar(2.0)
+    assert eval_instant_query("scalar(round(vector(2.6)))", store, 300_000i64)? == .Scalar(3.0)
+    assert eval_instant_query("scalar(round(vector(13), 5))", store, 300_000i64)? == .Scalar(15.0)
+    assert eval_instant_query("scalar(clamp(vector(50), 0, 10))", store, 300_000i64)? == .Scalar(10.0)
+    assert eval_instant_query("scalar(clamp_min(vector(-5), 0))", store, 300_000i64)? == .Scalar(0.0)
+    assert eval_instant_query("scalar(clamp_max(vector(50), 10))", store, 300_000i64)? == .Scalar(10.0)
+    assert eval_instant_query("scalar(sqrt(temp_c{host=\"h2\"}))", store, 300_000i64)? == .Scalar(6.0)
+
+    // `absent` on missing metric preserves equality matchers
+    match eval_instant_query("absent(nonexistent{env=\"prod\"})", store, 300_000i64)? {
+        .Vector(v) => {
+            assert v.len() == 1u64
+            assert v[0u64].value == 1.0
+            assert label_get(v[0u64].labels.view_of(), "env") == "prod"
+        },
+        _ => std.r#test.fail_msg("expected Vector"),
+    }
+    // `absent` on existing metric returns empty vector
+    match eval_instant_query("absent(temp_c{host=\"h1\"})", store, 300_000i64)? {
+        .Vector(v) => assert v.is_empty(),
+        _ => std.r#test.fail_msg("expected Vector"),
+    }
+
+    // `label_join` and `label_replace`
+    match eval_instant_query("label_join(http_requests_total{instance=\"a\", code=\"200\"}, \"target\", \"-\", \"job\", \"instance\")", store, 300_000i64)? {
+        .Vector(v) => {
+            assert v.len() == 1u64
+            assert label_get(v[0u64].labels.view_of(), "target") == "api-a"
+        },
+        _ => std.r#test.fail_msg("expected Vector"),
+    }
+    match eval_instant_query("label_replace(node_info{instance=\"a\"}, \"geo\", \"$1\", \"region\", \"([a-z]+)-.*\")", store, 300_000i64)? {
+        .Vector(v) => {
+            assert v.len() == 1u64
+            assert label_get(v[0u64].labels.view_of(), "geo") == "us"
+        },
+        _ => std.r#test.fail_msg("expected Vector"),
+    }
+
+    // `histogram_quantile` (p50 and p90 on 100 observations: 50 in <=0.1, 90 in <=0.5, 100 in +Inf)
+    let hstore: InMemoryStore = InMemoryStore.new()
+    hstore.add_metric("lat_bucket", [("job", "api"), ("le", "0.1")], [(60_000i64, 50.0)])
+    hstore.add_metric("lat_bucket", [("job", "api"), ("le", "0.5")], [(60_000i64, 90.0)])
+    hstore.add_metric("lat_bucket", [("job", "api"), ("le", "+Inf")], [(60_000i64, 100.0)])
+    match eval_instant_query("histogram_quantile(0.5, lat_bucket)", hstore, 60_000i64)? {
+        .Vector(v) => {
+            assert v.len() == 1u64
+            assert approx_eq(v[0u64].value, 0.1, 1e-9)
+        },
+        _ => std.r#test.fail_msg("expected Vector"),
+    }
+    match eval_instant_query("histogram_quantile(0.7, lat_bucket)", hstore, 60_000i64)? {
+        .Vector(v) => {
+            assert v.len() == 1u64
+            // rank=70, halfway through [0.1, 0.5] bucket (50..90) => 0.3
+            assert approx_eq(v[0u64].value, 0.3, 1e-9)
+        },
+        _ => std.r#test.fail_msg("expected Vector"),
+    }
+
+    // Subquery: `max_over_time(sum(temp_c)[4m:1m])` at t=300s (max sum at t=300s is 30.5 + 36.0 = 66.5)
+    match eval_instant_query("max_over_time(sum(temp_c)[4m:1m])", store, 300_000i64)? {
+        .Vector(v) => {
+            assert v.len() == 1u64
+            assert approx_eq(v[0u64].value, 66.5, 1e-9)
+        },
+        _ => std.r#test.fail_msg("expected Vector"),
+    }
+}

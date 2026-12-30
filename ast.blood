@@ -1,0 +1,561 @@
+/// PromQL Abstract Syntax Tree (AST), label matchers, modifiers, and AST traversal.
+namespace promql
+
+/// The well-known metric name label (`"__name__"`).
+pub const METRIC_NAME_LABEL: str = "__name__"
+
+/// The four PromQL expression value types.
+@derive(Copy, Eq, Show)
+pub enum ValueType {
+    Vector,
+    Scalar,
+    Matrix,
+    String,
+}
+
+/// Canonical display name of a PromQL `ValueType`.
+pub fn ValueType.display(vt: ValueType) -> str {
+    match vt {
+        .Vector => "vector",
+        .Scalar => "scalar",
+        .Matrix => "matrix",
+        .String => "string",
+    }
+}
+
+/// Label matching operator inside `{...}` selectors.
+@derive(Copy, Eq, Show)
+pub enum MatchOp {
+    Equal,
+    NotEqual,
+    Re,
+    NotRe,
+}
+
+/// Canonical PromQL spelling of a `MatchOp`.
+pub fn MatchOp.display(op: MatchOp) -> str {
+    match op {
+        .Equal => "=",
+        .NotEqual => "!=",
+        .Re => "=~",
+        .NotRe => "!~",
+    }
+}
+
+/// A single label matcher (`name op "value"`).
+@derive(Eq, Show)
+pub struct Matcher {
+    pub op: MatchOp,
+    pub name: str,
+    pub value: str,
+}
+
+/// Create a new `Matcher`, validating any regex pattern for `Re` / `NotRe`.
+pub fn Matcher.checked(op: MatchOp, name: str, value: str) -> Matcher fails { ParseError } {
+    if op is .Re | .NotRe {
+        let _m: regex.Matcher = compile_promql_regex(value)?
+    }
+    Matcher { op, name: name.clone(), value: value.clone() }
+}
+
+/// Evaluate whether `m` matches the candidate label value `s`.
+pub fn Matcher.is_match(m: Matcher, s: str) -> bool fails { ParseError } {
+    match m.op {
+        .Equal => m.value == s,
+        .NotEqual => m.value != s,
+        .Re => {
+            let re: regex.Matcher = compile_promql_regex(m.value)?
+            re.matches(s)
+        },
+        .NotRe => {
+            let re: regex.Matcher = compile_promql_regex(m.value)?
+            !re.matches(s)
+        },
+    }
+}
+
+/// Label matchers on a vector selector (supporting both AND lists and PromQL OR groups).
+@derive(Eq, Show)
+pub struct Matchers {
+    pub matchers: Vec<Matcher>,
+    pub or_matchers: Vec<Vec<Matcher>>,
+}
+
+/// Empty `Matchers` list.
+pub fn Matchers.empty() -> Matchers {
+    Matchers { matchers: [], or_matchers: [] }
+}
+
+/// `Matchers` containing a single matcher.
+pub fn Matchers.one(move m: Matcher) -> Matchers {
+    let v: Vec<Matcher> = []
+    v.push(move m)
+    Matchers { matchers: move v, or_matchers: [] }
+}
+
+/// Append a matcher with AND semantics (adding to the active OR group if present).
+pub fn Matchers.append(mut ms: Matchers, move m: Matcher) {
+    if !ms.or_matchers.is_empty() {
+        let group: Vec<Matcher> = ms.or_matchers.pop() catch { std.NotFound => [] }
+        group.push(move m)
+        ms.or_matchers.push(move group)
+    } else {
+        ms.matchers.push(move m)
+    }
+}
+
+/// Start a new OR disjunction branch with `m`.
+pub fn Matchers.append_or(mut ms: Matchers, move m: Matcher) {
+    if !ms.matchers.is_empty() {
+        let prev: Vec<Matcher> = std.mem.take(mut ms.matchers)
+        ms.or_matchers.push(move prev)
+    }
+    let next_group: Vec<Matcher> = []
+    next_group.push(move m)
+    ms.or_matchers.push(move next_group)
+}
+
+/// True if there are no matchers at all or every matcher matches the empty string `""`.
+pub fn Matchers.matches_empty_only(ms: Matchers) -> bool fails { ParseError } {
+    if ms.matchers.is_empty() && ms.or_matchers.is_empty() {
+        return true
+    }
+    for m in ms.matchers {
+        if !m.is_match("")? { return false }
+    }
+    for group in ms.or_matchers {
+        for m in group {
+            if !m.is_match("")? { return false }
+        }
+    }
+    true
+}
+
+/// Find the first matcher value whose label name equals `name`.
+pub fn Matchers.find_value(ms: Matchers, name: str) -> Option<str> {
+    for m in ms.matchers {
+        if m.name == name { return .Some(m.value.clone()) }
+    }
+    for group in ms.or_matchers {
+        for m in group {
+            if m.name == name { return .Some(m.value.clone()) }
+        }
+    }
+    .None
+}
+
+/// Time offset modifier (`offset 5m` or `offset -5m`), stored in milliseconds.
+@derive(Copy, Eq, Show)
+pub enum Offset {
+    Pos(i64),
+    Neg(i64),
+}
+
+/// Signed offset duration in milliseconds (`Pos(d)` -> `+d`, `Neg(d)` -> `-d`).
+pub fn Offset.signed_ms(off: Offset) -> i64 {
+    match off {
+        .Pos(ms) => ms,
+        .Neg(ms) => -ms,
+    }
+}
+
+/// Step-invariant `@` modifier (`@ 1603774568`, `@ start()`, `@ end()`).
+@derive(Copy, Show)
+pub enum AtModifier {
+    Start,
+    End,
+    Timestamp(f64),
+}
+
+impl Eq for AtModifier {
+    fn eq(a: Self, b: Self) -> bool {
+        match (a, b) {
+            (.Start, .Start) => true,
+            (.End, .End) => true,
+            (.Timestamp(x), .Timestamp(y)) => f64_ast_eq(x, y),
+            _ => false,
+        }
+    }
+}
+
+/// Validate and normalize an `@ <seconds>` timestamp to millisecond precision.
+pub fn AtModifier.from_secs(secs: f64) -> AtModifier fails { ParseError } {
+    if !std.f64.is_finite(secs) || secs >= 9_000_000_000_000_000.0 || secs <= -9_000_000_000_000_000.0 {
+        let s: str = format_f64(secs)
+        fail .SemanticError { message: "timestamp out of bounds for @ modifier: $s" }
+    }
+    let rounded_ms: f64 = std.f64.round(secs * 1000.0)
+    let normalized: f64 = rounded_ms / 1000.0
+    .Timestamp(if normalized == 0.0 { 0.0 } else { normalized })
+}
+
+/// Aggregation grouping modifier (`by (...)` or `without (...)`).
+@derive(Eq, Show)
+pub enum LabelModifier {
+    By(Vec<str>),
+    Without(Vec<str>),
+}
+
+/// Binary vector matching grouping (`on (...)` or `ignoring (...)`).
+@derive(Eq, Show)
+pub enum VectorMatchGrouping {
+    On(Vec<str>),
+    Ignoring(Vec<str>),
+}
+
+/// Extract the label list from a `VectorMatchGrouping`.
+pub fn VectorMatchGrouping.labels(g: VectorMatchGrouping) -> [str] from { g } {
+    match g {
+        .On(ls) => ls.view_of(),
+        .Ignoring(ls) => ls.view_of(),
+    }
+}
+
+/// Binary vector matching cardinality and optional included labels from the "one" side.
+@derive(Eq, Show)
+pub enum VectorMatchCardinality {
+    OneToOne,
+    ManyToOne(Vec<str>),
+    OneToMany(Vec<str>),
+    ManyToMany,
+}
+
+/// Optional Prometheus 3.x fill values for unmatched series in binary operations.
+@derive(Copy, Show)
+pub struct VectorMatchFillValues {
+    pub lhs: Option<f64> = .None,
+    pub rhs: Option<f64> = .None,
+}
+
+impl Eq for VectorMatchFillValues {
+    fn eq(a: Self, b: Self) -> bool {
+        let lhs_ok: bool = match (a.lhs, b.lhs) {
+            (.None, .None) => true,
+            (.Some(x), .Some(y)) => f64_ast_eq(x, y),
+            _ => false,
+        }
+        if !lhs_ok { return false }
+        match (a.rhs, b.rhs) {
+            (.None, .None) => true,
+            (.Some(x), .Some(y)) => f64_ast_eq(x, y),
+            _ => false,
+        }
+    }
+}
+
+/// Binary operator modifier (`bool`, `on`/`ignoring`, `group_left`/`group_right`, `fill*`).
+@derive(Eq, Show)
+pub struct BinModifier {
+    pub card: VectorMatchCardinality = .OneToOne,
+    pub matching: Option<VectorMatchGrouping> = .None,
+    pub return_bool: bool = false,
+    pub fill_values: Option<VectorMatchFillValues> = .None,
+}
+
+/// All 14 Prometheus aggregation operators.
+@derive(Copy, Eq, Show)
+pub enum AggOp {
+    Sum,
+    Min,
+    Max,
+    Avg,
+    Group,
+    Stddev,
+    Stdvar,
+    Count,
+    CountValues,
+    Bottomk,
+    Topk,
+    Quantile,
+    Limitk,
+    LimitRatio,
+}
+
+/// Canonical lowercase PromQL name for an `AggOp`.
+pub fn AggOp.display(op: AggOp) -> str {
+    match op {
+        .Sum => "sum",
+        .Min => "min",
+        .Max => "max",
+        .Avg => "avg",
+        .Group => "group",
+        .Stddev => "stddev",
+        .Stdvar => "stdvar",
+        .Count => "count",
+        .CountValues => "count_values",
+        .Bottomk => "bottomk",
+        .Topk => "topk",
+        .Quantile => "quantile",
+        .Limitk => "limitk",
+        .LimitRatio => "limit_ratio",
+    }
+}
+
+/// Whether `op` requires a leading parameter argument.
+pub fn AggOp.has_param(op: AggOp) -> bool {
+    op is .Topk | .Bottomk | .CountValues | .Quantile | .Limitk | .LimitRatio
+}
+
+/// Convert a `TokenKind` into an `AggOp`.
+pub fn agg_op_from_token(k: TokenKind) -> Option<AggOp> {
+    match k {
+        .Sum => .Some(.Sum),
+        .Min => .Some(.Min),
+        .Max => .Some(.Max),
+        .Avg => .Some(.Avg),
+        .Group => .Some(.Group),
+        .Stddev => .Some(.Stddev),
+        .Stdvar => .Some(.Stdvar),
+        .Count => .Some(.Count),
+        .CountValues => .Some(.CountValues),
+        .Bottomk => .Some(.Bottomk),
+        .Topk => .Some(.Topk),
+        .Quantile => .Some(.Quantile),
+        .Limitk => .Some(.Limitk),
+        .LimitRatio => .Some(.LimitRatio),
+        _ => .None,
+    }
+}
+
+/// All 16 PromQL binary operators.
+@derive(Copy, Eq, Show)
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Pow,
+    Atan2,
+    Eql,
+    Neq,
+    Lte,
+    Lss,
+    Gte,
+    Gtr,
+    And,
+    Or,
+    Unless,
+}
+
+/// Canonical PromQL spelling of a `BinOp`.
+pub fn BinOp.display(op: BinOp) -> str {
+    match op {
+        .Add => "+",
+        .Sub => "-",
+        .Mul => "*",
+        .Div => "/",
+        .Mod => "%",
+        .Pow => "^",
+        .Atan2 => "atan2",
+        .Eql => "==",
+        .Neq => "!=",
+        .Lte => "<=",
+        .Lss => "<",
+        .Gte => ">=",
+        .Gtr => ">",
+        .And => "and",
+        .Or => "or",
+        .Unless => "unless",
+    }
+}
+
+/// Whether `op` is a comparison operator (`==`, `!=`, `<=`, `<`, `>=`, `>`).
+pub fn BinOp.is_comparison(op: BinOp) -> bool {
+    op is .Eql | .Neq | .Lte | .Lss | .Gte | .Gtr
+}
+
+/// Whether `op` is a logical/set operator (`and`, `or`, `unless`).
+pub fn BinOp.is_set_op(op: BinOp) -> bool {
+    op is .And | .Or | .Unless
+}
+
+/// Convert a `TokenKind` into a `BinOp`.
+pub fn bin_op_from_token(k: TokenKind) -> Option<BinOp> {
+    match k {
+        .Add => .Some(.Add),
+        .Sub => .Some(.Sub),
+        .Mul => .Some(.Mul),
+        .Div => .Some(.Div),
+        .Mod => .Some(.Mod),
+        .Pow => .Some(.Pow),
+        .Atan2 => .Some(.Atan2),
+        .Eqlc => .Some(.Eql),
+        .Neq => .Some(.Neq),
+        .Lte => .Some(.Lte),
+        .Lss => .Some(.Lss),
+        .Gte => .Some(.Gte),
+        .Gtr => .Some(.Gtr),
+        .Land => .Some(.And),
+        .Lor => .Some(.Or),
+        .Lunless => .Some(.Unless),
+        _ => .None,
+    }
+}
+
+/// Unary operator (`+` or `-`).
+@derive(Copy, Eq, Show)
+pub enum UnaryOp {
+    Pos,
+    Neg,
+}
+
+/// Aggregation expression node (`sum by (job) (up)`).
+@derive(Eq, Show)
+pub struct AggregateExpr {
+    pub op: AggOp,
+    pub expr: Box<Expr>,
+    pub param: Option<Box<Expr>>,
+    pub modifier: Option<LabelModifier>,
+}
+
+/// Unary expression node (`-metric`).
+@derive(Eq, Show)
+pub struct UnaryExpr {
+    pub op: UnaryOp,
+    pub expr: Box<Expr>,
+}
+
+/// Binary expression node (`lhs op [modifier] rhs`).
+@derive(Eq, Show)
+pub struct BinaryExpr {
+    pub op: BinOp,
+    pub lhs: Box<Expr>,
+    pub rhs: Box<Expr>,
+    pub modifier: Option<BinModifier>,
+}
+
+/// Subquery expression node (`expr[range:step] [@ ts] [offset d]`).
+@derive(Eq, Show)
+pub struct SubqueryExpr {
+    pub expr: Box<Expr>,
+    pub range_ms: i64,
+    pub step_ms: Option<i64>,
+    pub offset: Option<Offset>,
+    pub at: Option<AtModifier>,
+}
+
+/// Instant vector selector node (`metric{matchers} [@ ts] [offset d]`).
+@derive(Eq, Show)
+pub struct VectorSelector {
+    pub name: Option<str>,
+    pub matchers: Matchers,
+    pub offset: Option<Offset>,
+    pub at: Option<AtModifier>,
+}
+
+/// Create a simple `VectorSelector` from a metric name.
+pub fn VectorSelector.named(name: str) -> VectorSelector {
+    VectorSelector {
+        name: .Some(name.clone()),
+        matchers: Matchers.empty(),
+        offset: .None,
+        at: .None,
+    }
+}
+
+/// Range vector (matrix) selector node (`metric{matchers}[range] [@ ts] [offset d]`).
+@derive(Eq, Show)
+pub struct MatrixSelector {
+    pub vs: VectorSelector,
+    pub range_ms: i64,
+}
+
+/// Function call node (`rate(http_requests_total[5m])`).
+@derive(Eq, Show)
+pub struct Call {
+    pub func_name: str,
+    pub return_type: ValueType,
+    pub args: Vec<Expr>,
+}
+
+/// Root PromQL expression AST enum.
+@derive(Show)
+pub enum Expr {
+    Aggregate(AggregateExpr),
+    Unary(UnaryExpr),
+    Binary(BinaryExpr),
+    Paren(Box<Expr>),
+    Subquery(SubqueryExpr),
+    NumberLiteral(f64),
+    StringLiteral(str),
+    VectorSelector(VectorSelector),
+    MatrixSelector(MatrixSelector),
+    Call(Call),
+}
+
+/// Structural AST equality where `NaN == NaN` is treated as equal (matching Prometheus/promql-parser).
+impl Eq for Expr {
+    fn eq(a: Self, b: Self) -> bool {
+        match (a, b) {
+            (.Aggregate(x), .Aggregate(y)) => x == y,
+            (.Unary(x), .Unary(y)) => x == y,
+            (.Binary(x), .Binary(y)) => x == y,
+            (.Paren(x), .Paren(y)) => x == y,
+            (.Subquery(x), .Subquery(y)) => x == y,
+            (.NumberLiteral(x), .NumberLiteral(y)) => f64_ast_eq(x, y),
+            (.StringLiteral(x), .StringLiteral(y)) => x == y,
+            (.VectorSelector(x), .VectorSelector(y)) => x == y,
+            (.MatrixSelector(x), .MatrixSelector(y)) => x == y,
+            (.Call(x), .Call(y)) => x == y,
+            _ => false,
+        }
+    }
+}
+
+/// Compute the PromQL `ValueType` of any AST expression.
+pub fn Expr.value_type(e: Expr) -> ValueType {
+    match e {
+        .Aggregate(_) => .Vector,
+        .Unary(u) => u.expr.view().value_type(),
+        .Binary(b) => {
+            if b.lhs.view().value_type() == .Scalar && b.rhs.view().value_type() == .Scalar {
+                .Scalar
+            } else {
+                .Vector
+            }
+        },
+        .Paren(inner) => inner.view().value_type(),
+        .Subquery(_) => .Matrix,
+        .NumberLiteral(_) => .Scalar,
+        .StringLiteral(_) => .String,
+        .VectorSelector(_) => .Vector,
+        .MatrixSelector(_) => .Matrix,
+        .Call(c) => c.return_type,
+    }
+}
+
+/// Return `Some(val)` if `e` is a literal number, else `.None`.
+pub fn Expr.scalar_literal(e: Expr) -> Option<f64> {
+    match e {
+        .NumberLiteral(v) => .Some(v),
+        _ => .None,
+    }
+}
+
+/// Depth-first traversal of `expr`. Calls `visit(node)` in pre-order; returning `false` prunes that subtree.
+pub fn walk_expr(expr: Expr, visit: (Expr) -> bool) -> bool {
+    if !visit(expr) { return false }
+    match expr {
+        .Aggregate(a) => {
+            if a.param is .Some(p) {
+                if !walk_expr(p.view(), visit) { return false }
+            }
+            walk_expr(a.expr.view(), visit)
+        },
+        .Unary(u) => walk_expr(u.expr.view(), visit),
+        .Binary(b) => {
+            if !walk_expr(b.lhs.view(), visit) { return false }
+            walk_expr(b.rhs.view(), visit)
+        },
+        .Paren(inner) => walk_expr(inner.view(), visit),
+        .Subquery(s) => walk_expr(s.expr.view(), visit),
+        .Call(c) => {
+            for arg in c.args {
+                if !walk_expr(arg, visit) { return false }
+            }
+            true
+        },
+        .NumberLiteral(_) | .StringLiteral(_) | .VectorSelector(_) | .MatrixSelector(_) => true,
+    }
+}

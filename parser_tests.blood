@@ -1,0 +1,502 @@
+/// Comprehensive parser and semantic validation tests ported from GreptimeTeam/promql-parser.
+namespace promql
+
+priv fn assert_parses_ok(input: str) -> Expr needs { std.r#test.Asserts } {
+    let r: Result<Expr, ParseError> = try parse(input)
+    match r {
+        .Ok(e) => e,
+        .Err(err) => {
+            let msg: str = err.message()
+            std.r#test.fail_msg("expected valid PromQL '$input', got error: $msg")
+            .NumberLiteral(0.0)
+        },
+    }
+}
+
+priv fn assert_parse_fails(input: str) needs { std.r#test.Asserts } {
+    let r: Result<Expr, ParseError> = try parse(input)
+    if r.is_ok() {
+        std.r#test.fail_msg("expected parse error for '$input', but parsed ok")
+    }
+}
+
+priv fn assert_parse_err_contains(input: str, substr: str) needs { std.r#test.Asserts } {
+    let r: Result<Expr, ParseError> = try parse(input)
+    match r {
+        .Ok(_) => std.r#test.fail_msg("expected error containing '$substr' for '$input', but parsed ok"),
+        .Err(err) => {
+            let msg: str = err.message()
+            if !msg.contains(substr) {
+                std.r#test.fail_msg("for '$input', expected error containing '$substr', got '$msg'")
+            }
+        },
+    }
+}
+
+test "parse number literals including hex, octal, scientific, underscores, Inf, NaN" {
+    assert assert_parses_ok("1") == .NumberLiteral(1.0)
+    assert assert_parses_ok("Inf") == .NumberLiteral(std.f64.INFINITY)
+    assert assert_parses_ok("+Inf") == .NumberLiteral(std.f64.INFINITY)
+    assert assert_parses_ok("-Inf") == .NumberLiteral(std.f64.NEG_INFINITY)
+    assert assert_parses_ok("inf") == .NumberLiteral(std.f64.INFINITY)
+    assert assert_parses_ok(".5") == .NumberLiteral(0.5)
+    assert assert_parses_ok("5.") == .NumberLiteral(5.0)
+    assert assert_parses_ok("123.4567") == .NumberLiteral(123.4567)
+    assert assert_parses_ok("5e-3") == .NumberLiteral(0.005)
+    assert assert_parses_ok("5e3") == .NumberLiteral(5000.0)
+    assert assert_parses_ok("0xc") == .NumberLiteral(12.0)
+    assert assert_parses_ok("0x1F") == .NumberLiteral(31.0)
+    assert assert_parses_ok("0755") == .NumberLiteral(493.0)
+    assert assert_parses_ok("08") == .NumberLiteral(8.0)
+    assert assert_parses_ok("+5.5e-3") == .NumberLiteral(0.0055)
+    assert assert_parses_ok("-0755") == .NumberLiteral(-493.0)
+    assert assert_parses_ok("1_000") == .NumberLiteral(1000.0)
+    assert assert_parses_ok("1_000.5_0") == .NumberLiteral(1000.5)
+    assert assert_parses_ok("NaN") == .NumberLiteral(std.f64.NAN)
+    assert assert_parses_ok("nan") == .NumberLiteral(std.f64.NAN)
+    // Huge number overflows cleanly to +Inf
+    assert assert_parses_ok("1e400") == .NumberLiteral(std.f64.INFINITY)
+}
+
+test "parse string literals, escapes, and byte escapes" {
+    assert assert_parses_ok("\"double-quoted string \\\" with escaped quote\"") == .StringLiteral("double-quoted string \" with escaped quote")
+    assert assert_parses_ok("'single-quoted string \\' with escaped quote'") == .StringLiteral("single-quoted string ' with escaped quote")
+    assert assert_parses_ok("`backtick-quoted string`") == .StringLiteral("backtick-quoted string")
+    assert assert_parses_ok("\"\\xc3\\xbf\"") == .StringLiteral("ÿ")
+    assert assert_parses_ok("'\\xc3\\277'") == .StringLiteral("ÿ")
+    assert assert_parses_ok("\"\\u00ff\"") == .StringLiteral("ÿ")
+    assert assert_parses_ok("`\\xc3\\xbf`") == .StringLiteral("\\xc3\\xbf")
+    assert assert_parses_ok("\"\\xc3\\xbf/\\u00ff/ÿ-\\xf0\\x9f\\xa6\\x80\"") == .StringLiteral("ÿ/ÿ/ÿ-🦀")
+    assert assert_parses_ok("some_metric{\"\\xc3\\xbf\"=\"\\xc3\\xbf\"}") == assert_parses_ok("some_metric{\"ÿ\"=\"ÿ\"}")
+
+    assert_parse_fails("`\\\\``")
+    assert_parse_fails("\"\\")
+    assert_parse_fails("\"\\c\"")
+    assert_parse_fails("\"\\xFF\"")
+    assert_parse_fails("\"\\377\"")
+    assert_parse_fails("\"\\xc3\"")
+    assert_parse_fails("some_metric{a=\"\\xff\"}")
+    assert_parse_fails("some_metric{\"\\xff\"=\"a\"}")
+}
+
+test "parse standalone duration literals" {
+    assert assert_parses_ok("1ms") == .NumberLiteral(0.001)
+    assert assert_parses_ok("1s") == .NumberLiteral(1.0)
+    assert assert_parses_ok("1m") == .NumberLiteral(60.0)
+    assert assert_parses_ok("1h") == .NumberLiteral(3600.0)
+    assert assert_parses_ok("1d") == .NumberLiteral(86400.0)
+    assert assert_parses_ok("1y") == .NumberLiteral(31536000.0)
+    assert assert_parses_ok("1y2d4h8m16s32ms") == .NumberLiteral(31723696.032)
+}
+
+test "parse binary expressions and exact PromQL operator precedence" {
+    // `-1^2` == `-(1^2)` (unary binds looser than `^`)
+    let neg_pow: Expr = assert_parses_ok("-1^2")
+    let expected_neg_pow: Expr = .Unary(UnaryExpr {
+        op: .Neg,
+        expr: Box.new(.Binary(BinaryExpr {
+            op: .Pow,
+            lhs: Box.new(.NumberLiteral(1.0)),
+            rhs: Box.new(.NumberLiteral(2.0)),
+            modifier: .None,
+        })),
+    })
+    assert neg_pow == expected_neg_pow
+
+    // `-1^-2` == `-(1^(-2))`
+    let neg_pow_neg: Expr = assert_parses_ok("-1^-2")
+    let expected_neg_pow_neg: Expr = .Unary(UnaryExpr {
+        op: .Neg,
+        expr: Box.new(.Binary(BinaryExpr {
+            op: .Pow,
+            lhs: Box.new(.NumberLiteral(1.0)),
+            rhs: Box.new(.NumberLiteral(-2.0)),
+            modifier: .None,
+        })),
+    })
+    assert neg_pow_neg == expected_neg_pow_neg
+
+    // `2^3^4` is RIGHT-associative: `2 ^ (3 ^ 4)`
+    let right_pow: Expr = assert_parses_ok("2^3^4")
+    let expected_right_pow: Expr = .Binary(BinaryExpr {
+        op: .Pow,
+        lhs: Box.new(.NumberLiteral(2.0)),
+        rhs: Box.new(.Binary(BinaryExpr {
+            op: .Pow,
+            lhs: Box.new(.NumberLiteral(3.0)),
+            rhs: Box.new(.NumberLiteral(4.0)),
+            modifier: .None,
+        })),
+        modifier: .None,
+    })
+    assert right_pow == expected_right_pow
+
+    // `-1*2` == `(-1) * 2`
+    let neg_mul: Expr = assert_parses_ok("-1*2")
+    let expected_neg_mul: Expr = .Binary(BinaryExpr {
+        op: .Mul,
+        lhs: Box.new(.NumberLiteral(-1.0)),
+        rhs: Box.new(.NumberLiteral(2.0)),
+        modifier: .None,
+    })
+    assert neg_mul == expected_neg_mul
+
+    // `1 + 2 * 3` == `1 + (2 * 3)`
+    let add_mul: Expr = assert_parses_ok("1 + 2 * 3")
+    assert add_mul.value_type() == .Scalar
+    match add_mul {
+        .Binary(b) => {
+            assert b.op == .Add
+            assert b.lhs.view() == .NumberLiteral(1.0)
+        },
+        _ => std.r#test.fail_msg("expected Binary Add"),
+    }
+
+    // `and` / `unless` bind tighter than `or`
+    let set_prec: Expr = assert_parses_ok("foo and bar unless baz or qux")
+    match set_prec {
+        .Binary(top) => {
+            assert top.op == .Or
+            match top.lhs.view() {
+                .Binary(mid) => {
+                    assert mid.op == .Unless
+                    match mid.lhs.view() {
+                        .Binary(inner) => assert inner.op == .And,
+                        _ => std.r#test.fail_msg("expected And"),
+                    }
+                },
+                _ => std.r#test.fail_msg("expected Unless"),
+            }
+        },
+        _ => std.r#test.fail_msg("expected Or"),
+    }
+
+    // Valid binary queries with modifiers
+    let valid_bin: Vec<str> = [
+        "1 + 1", "1 - 1", "1 * 1", "1 / 1", "1 % 1", "1 atan2 2",
+        "1 == bool 1", "1 != bool 1", "1 > bool 1", "1 >= bool 1", "1 < bool 1", "1 <= bool 1",
+        "+1 + -2 * 1", "1 + 2/(3*1)", "1 < bool 2 - 1 * 2",
+        "foo * bar", "foo * sum", "foo == 1", "foo == bool 1", "2.5 / bar",
+        "foo and bar", "foo or bar", "foo unless bar",
+        "foo + bar or bla and blub",
+        "bar + on(foo) bla / on(baz, buz) group_right(test) blub",
+        "foo * on(test,blub) bar",
+        "foo * on(test,blub) group_left bar",
+        "foo and on(test,blub) bar",
+        "foo and on() bar",
+        "foo and ignoring(test,blub) bar",
+        "foo and ignoring() bar",
+        "foo unless on(bar) baz",
+        "foo / on(test,blub) group_left(bar) bar",
+        "foo / ignoring(test,blub) group_left(blub) bar",
+        "foo - on(test,blub) group_right(bar,foo) bar",
+        "a + sum",
+        "method_code:http_errors:rate5m{code=\"500\"} / ignoring(code) method:http_requests:rate5m",
+        "method_code:http_errors:rate5m / ignoring(code) group_left method:http_requests:rate5m",
+        "a + fill(-23) b",
+        "a + fill_left(-23) b",
+        "a + fill_right(42) b",
+        "a + fill_left(-23) fill_right(42) b",
+        "a + fill_right(42) fill_left(-23) b",
+        "a + on(b) group_left fill(-23) c",
+    ]
+    for q in valid_bin {
+        let _e: Expr = assert_parses_ok(q)
+    }
+}
+
+test "parse binary semantic validation rejects invalid combinations" {
+    assert_parse_err_contains("foo and 1", "set operator 'and' not allowed in binary scalar expression")
+    assert_parse_err_contains("1 and foo", "set operator 'and' not allowed in binary scalar expression")
+    assert_parse_err_contains("foo or 1", "set operator 'or' not allowed in binary scalar expression")
+    assert_parse_err_contains("1 or foo", "set operator 'or' not allowed in binary scalar expression")
+    assert_parse_err_contains("foo unless 1", "set operator 'unless' not allowed in binary scalar expression")
+    assert_parse_err_contains("1 unless foo", "set operator 'unless' not allowed in binary scalar expression")
+    assert_parse_err_contains("1 or on(bar) foo", "set operator 'or' not allowed in binary scalar expression")
+    assert_parse_err_contains("foo == on(bar) 10", "vector matching only allowed between vectors")
+    assert_parse_err_contains("foo + group_left(baz) bar", "unexpected <group_left>")
+    assert_parse_err_contains("foo + group_right(baz) bar", "unexpected <group_right>")
+    assert_parse_err_contains("foo and on(bar) group_left(baz) bar", "no grouping allowed for 'and' operation")
+    assert_parse_err_contains("foo or on(bar) group_right(baz) bar", "no grouping allowed for 'or' operation")
+    assert_parse_err_contains("foo unless on(bar) group_left(baz) bar", "no grouping allowed for 'unless' operation")
+    assert_parse_err_contains(
+        "http_requests{group=\"production\"} + on(instance) group_left(job,instance) cpu_count{type=\"smp\"}",
+        "must not occur in ON and GROUP clause at once",
+    )
+    assert_parse_err_contains("foo + bool bar", "bool modifier can only be used on comparison operators")
+    assert_parse_err_contains("foo + bool 10", "bool modifier can only be used on comparison operators")
+    assert_parse_err_contains("1 == 1", "comparisons between scalars must use BOOL modifier")
+    assert_parse_err_contains("1 and 1", "set operator 'and' not allowed")
+    assert_parse_err_contains("foo + on(a, a) bar", "duplicate label name")
+    assert_parse_err_contains("foo + ignoring(a, b, a) bar", "duplicate label name")
+    assert_parse_err_contains("\"hello\" + 1", "binary expression must contain only scalar and instant vector types")
+    assert_parse_err_contains("foo[5m] + bar", "binary expression must contain only scalar and instant vector types")
+}
+
+test "parse unary expressions and reject string/matrix operands" {
+    assert assert_parses_ok("-some_metric") == .Unary(UnaryExpr {
+        op: .Neg,
+        expr: Box.new(.VectorSelector(VectorSelector.named("some_metric"))),
+    })
+    assert assert_parses_ok("+some_metric") == .VectorSelector(VectorSelector.named("some_metric"))
+    assert assert_parses_ok(" +some_metric") == .VectorSelector(VectorSelector.named("some_metric"))
+
+    assert_parse_err_contains("-\"string\"", "unary expression only allowed on expressions of type scalar or vector")
+    assert_parse_err_contains("+\"string\"", "unary expression only allowed on expressions of type scalar or vector")
+    assert_parse_err_contains("-test[5m]", "unary expression only allowed on expressions of type scalar or vector")
+    assert_parse_err_contains("+test[5m]", "unary expression only allowed on expressions of type scalar or vector")
+}
+
+test "parse vector and matrix selectors, modifiers, regex validation, and error cases" {
+    let valid: Vec<str> = [
+        "foo", "min", "foo offset 5m", "foo offset -7m", "foo OFFSET 1h30m", "foo OFFSET 1h30ms",
+        "foo @ 1603774568", "foo @ -100", "foo @ .3", "foo @ 3.", "foo @ 3.33",
+        "foo @ 3.3333", "foo @ 3.3335", "foo @ 3e2", "foo @ 3e-1", "foo @ 0xA", "foo @ -3.3e1",
+        "foo:bar{a=\"bc\"}", "foo{NaN='bc'}", "foo{bar='}'}",
+        "foo{a=\"b\", foo!=\"bar\", test=~\"test\", bar!~\"baz\"}",
+        "foo{a=\"b\", foo!=\"bar\", test=~\"test\", bar!~\"baz\",}",
+        "{__name__=\"foo\",__name__=\"bar\"}",
+        "{__name__=~\"foo.+\",__name__=~\".*bar\"}",
+        "foo:bar{a=~\"bc{9}\"}",
+        "foo:bar{a=~\"bc{abc}\"}",
+        "test[5s]", "test[5m]", "test[5m30s]", "test[5h] OFFSET 5m",
+        "test[5d] OFFSET 10s", "test[5w] offset 2w",
+        "test{a=\"b\"}[5y] OFFSET 3d", "test{a=\"b\"}[5y] @ 1603774699",
+        "foo[1]", "some_metric[5m] OFFSET 1", "some_metric[5m] @ 1m",
+    ]
+    for q in valid {
+        let _e: Expr = assert_parses_ok(q)
+    }
+
+    assert_parse_err_contains("foo @ +Inf", "timestamp out of bounds")
+    assert_parse_err_contains("foo @ -Inf", "timestamp out of bounds")
+    assert_parse_err_contains("foo @ NaN", "timestamp out of bounds")
+    assert_parse_err_contains("some_metric{a=b}", "expected string")
+    assert_parse_err_contains("foo{gibberish}", "expected label matching operator")
+    assert_parse_err_contains("{}", "at least one non-empty matcher")
+    assert_parse_err_contains("{x=\"\"}", "at least one non-empty matcher")
+    assert_parse_err_contains("{x=~\".*\"}", "at least one non-empty matcher")
+    assert_parse_err_contains("{x!~\".+\"}", "at least one non-empty matcher")
+    assert_parse_err_contains("{x!=\"a\"}", "at least one non-empty matcher")
+    assert_parse_err_contains("foo{__name__=\"bar\"}", "metric name must not be set twice")
+    assert_parse_err_contains("foo{,}", "unexpected ','")
+    assert_parse_err_contains("foo{__name__ == \"bar\"}", "expected string")
+    assert_parse_err_contains("foo{a=~\"[unclosed\"}", "illegal regex")
+    assert_parse_err_contains("foo[0m]", "duration must be greater than 0")
+    assert_parse_err_contains("foo[]", "missing unit character in duration")
+    assert_parse_err_contains("some_metric[5m] OFFSET", "unexpected end of input in offset")
+    assert_parse_err_contains("some_metric OFFSET 1m[5m]", "no offset modifiers allowed before range")
+    assert_parse_err_contains("some_metric[5m] @", "unexpected end of input in @")
+    assert_parse_err_contains("some_metric @ 1234 [5m]", "no @ modifiers allowed before range")
+    assert_parse_err_contains("(foo + bar)[5m]", "ranges only allowed for vector selectors")
+    assert_parse_err_contains("1 offset 1d", "offset modifier must be preceded by")
+    assert_parse_err_contains("foo offset 1s offset 2s", "offset may not be set multiple times")
+    assert_parse_err_contains("foo @ 1 @ 2", "@ <timestamp> may not be set multiple times")
+}
+
+test "parse all 14 aggregation expressions and validate errors" {
+    let valid: Vec<str> = [
+        "sum by (foo) (some_metric)",
+        "avg by (foo)(some_metric)",
+        "max by (foo)(some_metric)",
+        "min(some_metric)",
+        "count(some_metric)",
+        "group by (env) (some_metric)",
+        "sum without (foo) (some_metric)",
+        "sum (some_metric) without (foo)",
+        "stddev(some_metric)",
+        "stdvar by (foo)(some_metric)",
+        "sum by ()(some_metric)",
+        "sum by (foo,bar,)(some_metric)",
+        "sum by (foo,)(some_metric)",
+        "topk(5, some_metric)",
+        "bottomk by (job) (3, some_metric)",
+        "quantile(0.95, some_metric)",
+        "count_values(\"value\", some_metric)",
+        "sum without(and, by, avg, count, alert, annotations)(some_metric)",
+        "sum(sum)",
+        "limitk by (group) (-1, http_requests)",
+        "limitk by (group) (1, http_requests)",
+        "limit_ratio(-1.1, http_requests)",
+        "limit_ratio(0.2, http_requests)",
+    ]
+    for q in valid {
+        let _e: Expr = assert_parses_ok(q)
+    }
+
+    assert_parse_fails("sum without(==)(some_metric)")
+    assert_parse_fails("sum without(,)(some_metric)")
+    assert_parse_fails("sum without(foo,,)(some_metric)")
+    assert_parse_fails("sum some_metric by (test)")
+    assert_parse_fails("sum (some_metric) by test")
+    assert_parse_err_contains("sum () by (test)", "no arguments for aggregate expression 'sum' provided")
+    assert_parse_fails("MIN keep_common (some_metric)")
+    assert_parse_fails("sum (some_metric) without (test) by (test)")
+    assert_parse_fails("sum without (test) (some_metric) by (test)")
+    assert_parse_err_contains("topk(some_metric)", "wrong number of arguments")
+    assert_parse_err_contains("topk(some_metric,)", "trailing commas not allowed")
+    assert_parse_err_contains("topk(some_metric, other_metric)", "expected type scalar")
+    assert_parse_err_contains("count_values(5, other_metric)", "expected type string")
+    assert_parse_err_contains("sum by (a, a) (some_metric)", "duplicate label name")
+    assert_parse_err_contains("sum(\"str\")", "expected type vector")
+}
+
+test "parse built-in functions, special cases, arity/type errors, and custom functions" {
+    let valid: Vec<str> = [
+        "time()",
+        "pi()",
+        "start()",
+        "end()",
+        "floor(some_metric{foo!=\"bar\"})",
+        "rate(some_metric[5m])",
+        "round(some_metric)",
+        "round(some_metric, 5)",
+        "max_of(1, 2)",
+        "min_of(1, 2)",
+        "integral(some_metric[5m])",
+        "integral(some_metric[5m], 1)",
+        "double_exponential_smoothing(some_metric[5m], 0.5, 0.1)",
+        "holt_winters(some_metric[5m], 0.5, 0.1)",
+        "absent(nonexistent{job=\"myjob\"})",
+        "absent(sum(nonexistent{job=\"myjob\"}))",
+        "absent_over_time(nonexistent{job=\"myjob\"}[1h])",
+        "delta(cpu_temp_celsius{host=\"zeus\"}[2h])",
+        "histogram_count(rate(http_request_duration_seconds[10m]))",
+        "histogram_fraction(0, 0.2, rate(http_request_duration_seconds[1h]))",
+        "histogram_avg(rate(http_request_duration_seconds[10m]))",
+        "histogram_quantile(0.9, sum by (job, le) (rate(http_request_duration_seconds_bucket[10m])))",
+        "histogram_quantiles(m, \"q\", 0.5, 0.9, 0.99)",
+        "histogram_stddev(rate(http_request_duration_seconds[10m]))",
+        "histogram_stdvar(rate(http_request_duration_seconds[10m]))",
+        "increase(http_requests_total{job=\"api-server\"}[5m])",
+        "irate(http_requests_total{job=\"api-server\"}[5m])",
+        "label_join(up{job=\"api-server\"}, \"foo\", \",\", \"src1\", \"src2\", \"src3\")",
+        "label_replace(up{job=\"api-server\"}, \"foo\", \"$1\", \"service\", \"(.*):.*\")",
+        "sort_by_label(sum(up) by (job), \"src1\", \"src2\")",
+        "sort_by_label_desc(sum(up) by (job), \"src1\")",
+        "hour()", "hour(up)", "day_of_week()", "days_in_month(up)", "year()",
+        "info(http_requests_total)", "info(http_requests_total, {version=~\"1.*\"})",
+        // Special scalar cases in Prometheus docs
+        "exp(+Inf)", "exp(NaN)",
+        "ln(+Inf)", "ln(NaN)", "ln(0)", "ln(-1)",
+        "log2(+Inf)", "log2(NaN)", "log2(0)", "log2(-1)",
+        "log10(+Inf)", "log10(NaN)", "log10(0)", "log10(-1)",
+    ]
+    for q in valid {
+        let _e: Expr = assert_parses_ok(q)
+    }
+
+    assert_parse_err_contains("floor()", "expected 1 argument(s) in call to 'floor', got 0")
+    assert_parse_err_contains("floor(some_metric, other_metric)", "expected 1 argument(s) in call to 'floor', got 2")
+    assert_parse_err_contains("floor(1)", "expected type vector in call to function 'floor', got scalar")
+    assert_parse_err_contains("hour(a, b, c)", "expected at most 1 argument(s) in call to 'hour', got 3")
+    assert_parse_err_contains("time(some_metric)", "expected 0 argument(s) in call to 'time', got 1")
+    assert_parse_err_contains("non_existent_fn()", "unknown function with name 'non_existent_fn'")
+    assert_parse_err_contains("rate(some_metric)", "expected type matrix in call to function 'rate', got vector")
+    assert_parse_err_contains("integral()", "expected at least 1 argument(s) in call to 'integral', got 0")
+    assert_parse_err_contains("integral(m[5m], 1, 2)", "expected at most 2 argument(s) in call to 'integral', got 3")
+    assert_parse_err_contains("integral(m[5m], \"s\")", "expected type scalar in call to function 'integral', got string")
+    assert_parse_err_contains("ln(1)", "expected type vector in call to function 'ln', got scalar")
+    assert_parse_err_contains("exp(1)", "expected type vector in call to function 'exp', got scalar")
+    assert_parse_err_contains("label_join()", "expected at least 3 argument(s)")
+    assert_parse_err_contains("sort_by_label()", "expected at least 1 argument(s)")
+    assert_parse_err_contains("info(up, other_metric{a=\"b\"})", "expected label selectors only")
+    assert_parse_err_contains("info(up, +{a=\"b\"})", "expected label selectors only")
+    assert_parse_err_contains("rate(some_metric[5m]) @ 1234", "@ modifier must be preceded by")
+
+    // Custom functions via parse_with_functions (e.g. Thanos xrate)
+    let custom: Vec<FunctionSpec> = [
+        FunctionSpec.new("xrate", [.Matrix], 0i32, .Vector, true),
+    ]
+    let e: Expr = parse_with_functions("sum by (instance) (xrate(http_requests_total[5m]))", custom.view_of())?
+    assert e.value_type() == .Vector
+    let bad_custom: Result<Expr, ParseError> = try parse_with_functions("xrate(http_requests_total)", custom.view_of())
+    assert bad_custom.is_err()
+    // Conflicting with built-in must fail
+    let conflict: Vec<FunctionSpec> = [
+        FunctionSpec.new("rate", [.Matrix], 0i32, .Vector, false),
+    ]
+    let conflict_res: Result<Expr, ParseError> = try parse_with_functions("rate(up[5m])", conflict.view_of())
+    assert conflict_res.is_err()
+}
+
+test "parse subqueries, preprocessors, OR filters, and Prometheus 3 UTF-8 identifiers" {
+    let valid: Vec<str> = [
+        "foo{bar=\"baz\"}[10m:6s]",
+        "foo{bar=\"baz\"}[10m5s:1h6ms]",
+        "foo[10m:]",
+        "min_over_time(rate(foo{bar=\"baz\"}[2s])[5m:5s])",
+        "min_over_time(rate(foo{bar=\"baz\"}[2s])[5m:])[4m:3s]",
+        "min_over_time(rate(foo{bar=\"baz\"}[2s])[5m:] offset 4m)[4m:3s]",
+        "min_over_time(rate(foo{bar=\"baz\"}[2s])[5m:] @ 1603775091)[4m:3s]",
+        "min_over_time(rate(foo{bar=\"baz\"}[2s])[5m:] @ -160377509)[4m:3s]",
+        "some_metric OFFSET 1m [10m:5s]",
+        "some_metric @ 123 [10m:5s]",
+        "some_metric @ 123 offset 1m [10m:5s]",
+        "some_metric offset 1m @ 123 [10m:5s]",
+        "some_metric[10m:5s] offset 1m @ 123",
+        "(foo + bar{nm=\"val\"})[5m:] offset 10m",
+        "(foo + bar{nm=\"val\"} @ 1234)[5m:] @ 1603775019",
+        "foo @ start()", "foo @ end()",
+        "test[5y] @ start()", "test[5y] @ end()",
+        "foo[10m:6s] @ start()",
+        "start", "end", "start{end=\"foo\"}", "end{start=\"foo\"}",
+        "foo unless on(start) bar", "foo unless on(end) bar",
+        "foo{label1=\"1\" or label1=\"2\"}",
+        "foo{label1=\"1\" OR label1=\"2\"}",
+        "foo{label1=\"1\" Or label1=\"2\"}",
+        "foo{label1=\"1\" oR label1=\"2\"}",
+        "foo{label1=\"1\" or or=\"or\"}",
+        "foo{label1=\"1\", label2=\"2\" or label1=\"3\" or label1=\"4\"}",
+    ]
+    for q in valid {
+        let _e: Expr = assert_parses_ok(q)
+    }
+
+    // Prometheus 3 UTF-8 quoted metric/label names
+    assert assert_parses_ok("{\"some.metric\"}") == assert_parses_ok("{__name__=\"some.metric\"}")
+    assert assert_parses_ok("sum by (\"foo\")(some_metric{})") == assert_parses_ok("sum by (foo)(some_metric{})")
+    let utf8_sel: Expr = assert_parses_ok("some_metric{\"service.name\"=\"api-server\"}")
+    assert utf8_sel.value_type() == .Vector
+
+    // Subquery and OR fail cases
+    assert_parse_err_contains("test[5d] OFFSET 10s [10m:5s]", "subquery is only allowed on vector, got matrix instead")
+    assert_parse_err_contains("(foo + bar{nm=\"val\"})[5m:][10m:5s]", "subquery is only allowed on vector, got matrix instead")
+    assert_parse_err_contains("rate(food[1m])[1h] offset 1h", "ranges only allowed for vector selectors")
+    assert_parse_fails("foo{or}")
+    assert_parse_fails("foo{label1=\"1\" or}")
+    assert_parse_fails("foo{or label1=\"1\"}")
+    assert_parse_fails("foo{label1=\"1\" or or label2=\"2\"}")
+}
+
+test "parse corner errors, walk_expr visitor, and MAX_DEPTH limit" {
+    assert_parse_err_contains("", "no expression found in input")
+    assert_parse_err_contains("# just a comment\n\n", "no expression found in input")
+    assert_parse_fails("1+")
+    assert_parse_fails("1 /")
+    assert_parse_fails("*1")
+    assert_parse_fails("a - on(b) ignoring(c) d")
+    assert_parse_fails("-=")
+    assert_parse_fails("++-++-+-+-<")
+    assert_parse_fails("e-+=/(0)")
+
+    // Exceeding MAX_DEPTH (128) fails cleanly without stack overflow
+    let deep: str = std.text.repeat("(", 140u64)
+    deep.push("1")
+    deep.push(std.text.repeat(")", 140u64))
+    let r: Result<Expr, ParseError> = try parse(deep)
+    match r {
+        .Err(.DepthLimitExceeded { max_depth }) => assert max_depth == MAX_DEPTH,
+        _ => std.r#test.fail_msg("expected DepthLimitExceeded"),
+    }
+
+    // `walk_expr` traverses every node and supports pruning
+    let ast: Expr = assert_parses_ok("sum by (job) (rate(http_requests_total{job=\"api\"}[5m]))")
+    let all_have_job: bool = walk_expr(ast) { node =>
+        match node {
+            .MatrixSelector(ms) => ms.vs.matchers.find_value("job") == .Some("api"),
+            _ => true,
+        }
+    }
+    assert all_have_job
+}

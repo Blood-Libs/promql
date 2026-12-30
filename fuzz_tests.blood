@@ -1,0 +1,226 @@
+/// Property-based and fuzz tests using `std.Tape`:
+/// 1. Lexer and parser never trap on arbitrary bytes/tokens.
+/// 2. Roundtrip invariant: `parse(format(e)) == e` and `parse(prettify(e)) == e`.
+/// 3. Duration and string escape roundtrip invariants.
+namespace promql
+
+priv fn pick_token_piece(mut t: std.Tape) -> str {
+    let idx: u64 = t.pick(40u64)
+    match idx {
+        0u64 => "foo",
+        1u64 => "bar:baz",
+        2u64 => "123",
+        3u64 => "0x1F",
+        4u64 => "1_000.5",
+        5u64 => "5m",
+        6u64 => "1h30m",
+        7u64 => "+",
+        8u64 => "-",
+        9u64 => "*",
+        10u64 => "/",
+        11u64 => "%",
+        12u64 => "^",
+        13u64 => "==",
+        14u64 => "!=",
+        15u64 => "<=",
+        16u64 => ">=",
+        17u64 => "=~",
+        18u64 => "!~",
+        19u64 => "(",
+        20u64 => ")",
+        21u64 => "{",
+        22u64 => "}",
+        23u64 => "[",
+        24u64 => "]",
+        25u64 => ":",
+        26u64 => ",",
+        27u64 => "@",
+        28u64 => "offset",
+        29u64 => "sum",
+        30u64 => "by",
+        31u64 => "without",
+        32u64 => "on",
+        33u64 => "ignoring",
+        34u64 => "group_left",
+        35u64 => "bool",
+        36u64 => "or",
+        37u64 => "\"abc\"",
+        38u64 => "`raw`",
+        _ => "# comment\n",
+    }
+}
+
+test "fuzz lexer and parser never trap on arbitrary token soup" (seed: u64, mut t: std.Tape) {
+    let _seed: u64 = seed
+    let count: u64 = t.uint_span(1u64, 24u64)
+    let query: str = ""
+    for i in 0u64..count {
+        if i > 0u64 && t.bool() {
+            query.push(" ")
+        }
+        query.push(pick_token_piece(mut t))
+    }
+    let lex_res: Result<Vec<Token>, ParseError> = try lex(query)
+    let lex_ok_or_msg: bool = match lex_res {
+        .Ok(toks) => !toks.is_empty() && toks[toks.len() - 1u64].kind == .Eof,
+        .Err(err) => !err.message().is_empty(),
+    }
+    assert lex_ok_or_msg
+    let parse_res: Result<Expr, ParseError> = try parse(query)
+    match parse_res {
+        .Ok(e) => {
+            // Any expression that parses must also format and re-parse cleanly!
+            let formatted: str = format(e)
+            let reparsed: Expr = parse(formatted)?
+            assert format(reparsed) == formatted
+        },
+        .Err(err) => {
+            assert !err.message().is_empty()
+        },
+    }
+}
+
+test "fuzz lexer and parser never trap on arbitrary printable and non-ASCII text" (seed: u64, mut t: std.Tape) {
+    let _seed: u64 = seed
+    let n: u64 = t.uint_span(0u64, 48u64)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for _i in 0u64..n {
+        let b: u8 = t.uint_span(9u64, 126u64).to_u8()
+        buf.push_byte(b)
+    }
+    let s: str = std.text.from_utf8_lossy(buf.view_of())
+    let lex_res: Result<Vec<Token>, ParseError> = try lex(s)
+    let lex_valid: bool = match lex_res {
+        .Ok(toks) => !toks.is_empty() && toks[toks.len() - 1u64].kind == .Eof,
+        .Err(err) => !err.message().is_empty(),
+    }
+    assert lex_valid
+    let parse_res: Result<Expr, ParseError> = try parse(s)
+    let parse_valid: bool = match parse_res {
+        .Ok(e) => !format(e).is_empty(),
+        .Err(err) => !err.message().is_empty(),
+    }
+    assert parse_valid
+}
+
+/// Generate a random valid PromQL vector expression for roundtrip testing.
+priv fn gen_vector_expr(mut t: std.Tape, depth: u64) -> str {
+    if depth == 0u64 {
+        let kind: u64 = t.pick(4u64)
+        return match kind {
+            0u64 => "http_requests_total",
+            1u64 => "up{env!=\"dev\",job=\"api\"}",
+            2u64 => "metric:rate5m{code=~\"2..\",host!~\"tmp.*\"} offset 5m",
+            _ => "node_cpu_seconds_total{mode=\"idle\"} @ 1700000000",
+        }
+    }
+    let kind: u64 = t.pick(6u64)
+    match kind {
+        0u64 => {
+            let inner: str = gen_vector_expr(mut t, depth - 1u64)
+            let op: str = match t.pick(4u64) {
+                0u64 => "sum",
+                1u64 => "avg",
+                2u64 => "min",
+                _ => "max",
+            }
+            if t.bool() {
+                "$op by (job) ($inner)"
+            } else {
+                "$op without (instance) ($inner)"
+            }
+        },
+        1u64 => {
+            let lhs: str = gen_vector_expr(mut t, depth - 1u64)
+            let rhs: str = gen_vector_expr(mut t, depth - 1u64)
+            let op: str = match t.pick(5u64) {
+                0u64 => "+",
+                1u64 => "-",
+                2u64 => "*",
+                3u64 => "/",
+                _ => "and",
+            }
+            "($lhs) $op ($rhs)"
+        },
+        2u64 => {
+            let inner: str = gen_vector_expr(mut t, depth - 1u64)
+            let fn_name: str = match t.pick(4u64) {
+                0u64 => "abs",
+                1u64 => "ceil",
+                2u64 => "floor",
+                _ => "sqrt",
+            }
+            "$fn_name($inner)"
+        },
+        3u64 => {
+            let inner: str = gen_vector_expr(mut t, depth - 1u64)
+            let fn_name: str = match t.pick(3u64) {
+                0u64 => "max_over_time",
+                1u64 => "avg_over_time",
+                _ => "min_over_time",
+            }
+            "$fn_name(($inner)[5m:1m])"
+        },
+        4u64 => {
+            let inner: str = gen_vector_expr(mut t, depth - 1u64)
+            "topk(5, $inner)"
+        },
+        _ => {
+            let inner: str = gen_vector_expr(mut t, depth - 1u64)
+            "-($inner)"
+        },
+    }
+}
+
+test "property roundtrip parse(format(e)) == e and parse(prettify(e)) == e" (seed: u64, mut t: std.Tape) {
+    let _seed: u64 = seed
+    let q: str = gen_vector_expr(mut t, 3u64)
+    let ast: Expr = parse(q)?
+    let compact: str = format(ast)
+    let pretty: str = prettify_with_width(ast, 20u64)
+
+    let reparsed_compact: Expr = parse(compact)?
+    let reparsed_pretty: Expr = parse(pretty)?
+
+    assert reparsed_compact == ast
+    assert reparsed_pretty == ast
+    assert format(reparsed_compact) == compact
+    assert format(reparsed_pretty) == compact
+
+    // Also test non-canonical input order (unsorted matchers) reaches exact fixed point
+    let unsorted_ast: Expr = parse("up{job=\"api\",env!=\"dev\"}")?
+    let canon: Expr = parse(format(unsorted_ast))?
+    assert parse(format(canon))? == canon
+    assert parse(prettify(canon))? == canon
+}
+
+test "property duration format and parse roundtrip" (seed: u64, mut t: std.Tape) {
+    let _seed: u64 = seed
+    let ms: i64 = t.int_span(1i64, 100_000_000_000i64)
+    let formatted: str = format_duration(ms)
+    let parsed_ms: i64 = parse_duration(formatted)?
+    assert parsed_ms == ms
+}
+
+test "property string escape and unquote roundtrip" (seed: u64, mut t: std.Tape) {
+    let _seed: u64 = seed
+    let n: u64 = t.uint_span(0u64, 32u64)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for _i in 0u64..n {
+        let pick: u64 = t.pick(8u64)
+        let b: u8 = match pick {
+            0u64 => '\\',
+            1u64 => '"',
+            2u64 => '\n',
+            3u64 => '\r',
+            4u64 => '\t',
+            5u64 => '\'',
+            _ => t.uint_span(32u64, 126u64).to_u8(),
+        }
+        buf.push_byte(b)
+    }
+    let s: str = buf.to_str()?
+    let esc: str = escape_string(s)
+    let quoted: str = "\"$esc\""
+    assert unquote_string(quoted)? == s
+}
