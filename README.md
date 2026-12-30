@@ -1,5 +1,7 @@
 # promql
 
+[![BloodPkg](https://bloodpkg.org/badge/blood-libs/promql.svg)](https://bloodpkg.org/pkg/blood-libs/promql/)
+
 A pure Blood (`v0.0.26`) Prometheus PromQL 2.x/3.x parser, typed AST, semantic
 validator, canonical formatter, multi-line prettifier, and in-memory instant
 evaluator.
