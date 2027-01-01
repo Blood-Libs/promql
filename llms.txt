@@ -1,0 +1,30 @@
+# promql (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) Prometheus PromQL 2.x/3.x parser, typed AST, 92-function validator, prettifier, and in-memory instant evaluator
+
+- Version: v0.1.0
+- Package name: promql
+- Install: `blood pkg add github:Blood-Libs/promql@v0.1.0`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/promql
+- Docs: https://blood-libs.github.io/promql/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.695 ms vs Rust 2.657 ms (3.82x Rust/Blood)
+- WASM32: Blood 1.527 ms (Rust N/A freestanding)
+- Native ELF: Blood 981.9 KiB vs Rust 2225.1 KiB (-56%)
+- Peak RSS: Blood 2812 KiB vs Rust 4716 KiB (-40%)
+
+## Modules (9 source files, 7223 LOC, 39 pub fn)
+- `ast.blood` (561 LOC, 3 pub fn, 23 pub types)
+- `error.blood` (48 LOC, 0 pub fn, 2 pub types)
+- `eval.blood` (1852 LOC, 3 pub fn, 7 pub types)
+- `format.blood` (381 LOC, 8 pub fn, 1 pub types)
+- `functions.blood` (292 LOC, 3 pub fn, 1 pub types)
+- `lexer.blood` (510 LOC, 1 pub fn, 0 pub types)
+- `parser.blood` (1065 LOC, 2 pub fn, 1 pub types)
+- `token.blood` (296 LOC, 3 pub fn, 2 pub types)
+- `util.blood` (689 LOC, 16 pub fn, 7 pub types)
